@@ -47,6 +47,7 @@ from kiro.config import DEBUG_MODE
 LOGGED_ENDPOINTS = frozenset({
     "/v1/chat/completions",  # OpenAI-compatible endpoint
     "/v1/messages",          # Anthropic-compatible endpoint
+    "/v1/responses",         # OpenAI Responses API endpoint (Codex CLI >= 0.149.1)
 })
 
 

@@ -78,7 +78,8 @@ async def stream_kiro_to_openai_internal(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    intercept_web_search: bool = True
 ) -> AsyncGenerator[str, None]:
     """
     Internal generator for converting Kiro stream to OpenAI format.
@@ -197,7 +198,7 @@ async def stream_kiro_to_openai_internal(
                 # ==============================================================================
                 
                 # INTERCEPT web_search tool calls (Path B - MCP emulation)
-                if tool_name == "web_search":
+                if tool_name == "web_search" and intercept_web_search:
                     from kiro.mcp_tools import call_kiro_mcp_api, generate_search_summary
                     
                     logger.info("Intercepted web_search tool call (Path B - MCP emulation)")
@@ -454,7 +455,8 @@ async def stream_kiro_to_openai(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    intercept_web_search: bool = True
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to OpenAI format.
@@ -477,7 +479,8 @@ async def stream_kiro_to_openai(
     async for chunk in stream_kiro_to_openai_internal(
         client, response, model, model_cache, auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        intercept_web_search=intercept_web_search
     ):
         yield chunk
 
@@ -492,7 +495,8 @@ async def stream_with_first_token_retry(
     max_retries: int = FIRST_TOKEN_MAX_RETRIES,
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    intercept_web_search: bool = True
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout.
@@ -557,7 +561,8 @@ async def stream_with_first_token_retry(
             auth_manager,
             first_token_timeout=first_token_timeout,
             request_messages=request_messages,
-            request_tools=request_tools
+            request_tools=request_tools,
+            intercept_web_search=intercept_web_search
         ):
             yield chunk
     
@@ -580,7 +585,8 @@ async def collect_stream_response(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    intercept_web_search: bool = True
 ) -> dict:
     """
     Collect full response from streaming stream.
@@ -614,7 +620,8 @@ async def collect_stream_response(
         model_cache,
         auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        intercept_web_search=intercept_web_search
     ):
         if not chunk_str.startswith("data:"):
             continue

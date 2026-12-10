@@ -1884,3 +1884,16 @@ class TestAnthropicToKiroIntegration:
         print(f"Checking for <max_thinking_length>6000</max_thinking_length>...")
         assert "<max_thinking_length>6000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+
+def test_web_search_tool_result_kept_as_text_in_history():
+    """Regression: earlier web search results were dropped from assistant history."""
+    from kiro.converters_anthropic import convert_anthropic_content_to_text
+    text = convert_anthropic_content_to_text([
+        {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "rust"}},
+        {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+            {"type": "web_search_result", "title": "Rust 1.99", "url": "https://x", "encrypted_content": "Rust 1.99 released"}
+        ]},
+        {"type": "text", "text": "done"},
+    ])
+    assert "Rust 1.99 released" in text and "https://x" in text and text.endswith("done")

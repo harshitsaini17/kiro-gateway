@@ -1485,3 +1485,58 @@ class TestStreamingOpenaiTruncationDetection:
         # Should extract "length" from streaming chunks
         assert result["choices"][0]["finish_reason"] == "length"
         print("✓ collect_stream_response extracts finish_reason correctly")
+
+class TestWebSearchInterceptionScope:
+    """
+    Regression: the gateway intercepted EVERY tool named web_search, including a
+    client-defined one (Hermes, OpenCode). The client then got the raw search
+    dump as assistant text with finish_reason=stop and its agent loop ended.
+    Interception must only happen for the tool the gateway injected itself.
+    """
+
+    WS_TOOL = {
+        "id": "call_ws",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "rust release"}'},
+    }
+
+    @pytest.mark.asyncio
+    async def test_client_web_search_passed_through_as_tool_call(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use=self.WS_TOOL)
+
+        mcp = AsyncMock(return_value=("srv", {"results": []}))
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream), \
+             patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]), \
+             patch('kiro.mcp_tools.call_kiro_mcp_api', mcp):
+            chunks = [c async for c in stream_kiro_to_openai(
+                mock_http_client, mock_response, "claude-sonnet-4",
+                mock_model_cache, mock_auth_manager, intercept_web_search=False
+            )]
+
+        mcp.assert_not_called()
+        joined = "".join(chunks)
+        assert '"tool_calls"' in joined and "web_search" in joined
+        assert '"finish_reason": "tool_calls"' in joined
+        assert "<web_search>" not in joined
+
+    @pytest.mark.asyncio
+    async def test_injected_web_search_still_intercepted(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use=self.WS_TOOL)
+
+        mcp = AsyncMock(return_value=("srv", {"results": [{"title": "T", "url": "u", "snippet": "s"}]}))
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream), \
+             patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]), \
+             patch('kiro.mcp_tools.call_kiro_mcp_api', mcp):
+            chunks = [c async for c in stream_kiro_to_openai(
+                mock_http_client, mock_response, "claude-sonnet-4",
+                mock_model_cache, mock_auth_manager, intercept_web_search=True
+            )]
+
+        mcp.assert_awaited_once()
+        assert "<web_search>" in "".join(chunks)

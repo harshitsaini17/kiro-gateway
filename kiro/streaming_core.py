@@ -274,7 +274,28 @@ async def _process_chunk(
             else:
                 # No thinking parser - pass through as-is
                 yield KiroEvent(type="content", content=content)
-        
+
+        elif event["type"] == "reasoning":
+            # Native reasoning (e.g., claude-opus-4.8) arrives over a dedicated
+            # channel with clean text (no <thinking> tags), so it bypasses the
+            # tag-based ThinkingParser. Convert it to a "thinking" event so all
+            # output layers (OpenAI + Anthropic, streaming + non-streaming)
+            # handle it uniformly. Apply the configured handling mode.
+            reasoning_text = event["data"]
+            if thinking_parser and reasoning_text:
+                processed_thinking = thinking_parser.process_for_output(
+                    reasoning_text,
+                    is_first=False,
+                    is_last=False,
+                )
+                if processed_thinking:
+                    yield KiroEvent(
+                        type="thinking",
+                        thinking_content=processed_thinking,
+                        is_first_thinking_chunk=False,
+                        is_last_thinking_chunk=False,
+                    )
+
         elif event["type"] == "usage":
             yield KiroEvent(type="usage", usage=event["data"])
         
@@ -476,7 +497,27 @@ async def stream_with_first_token_retry(
             
             # Continue to next attempt
             continue
+        
+        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+            # Kiro API dropped the connection mid-stream without completing
+            # the response. This is a transient error - retry the request.
+            last_error = e
+            error_msg = str(e) if str(e) else "(empty message)"
+            logger.warning(
+                f"[ConnectionDrop] Attempt {attempt + 1}/{max_retries} failed - "
+                f"upstream connection dropped: {error_msg}"
+            )
             
+            # Close current response if open
+            if response:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            
+            # Continue to next attempt
+            continue
+        
         except Exception as e:
             # Other errors - no retry, propagate
             # Use positional argument to avoid loguru interpreting curly braces in error message as format placeholders
@@ -491,15 +532,129 @@ async def stream_with_first_token_retry(
             raise
     
     # All attempts exhausted - raise error
+    error_type_name = type(last_error).__name__ if last_error else "Unknown"
     logger.error(
-        f"[FirstTokenTimeout] All {max_retries} attempts exhausted - "
-        f"model never responded within {first_token_timeout}s per attempt"
+        f"[StreamRetry] All {max_retries} attempts exhausted - "
+        f"last error: [{error_type_name}] {last_error}"
     )
     
     if on_all_retries_failed:
         raise on_all_retries_failed(max_retries, first_token_timeout)
     else:
         raise Exception(
-            f"Model did not respond within {first_token_timeout}s after {max_retries} attempts. "
+            f"Streaming failed after {max_retries} attempts "
+            f"(last error: [{error_type_name}] {last_error}). "
             "Please try again."
         )
+
+
+# ==================================================================================================
+# Non-Streaming Retry Logic
+# ==================================================================================================
+
+
+async def collect_with_retry(
+    make_request: Callable[[], Awaitable[httpx.Response]],
+    collect_fn: Callable[[httpx.Response], Awaitable[Any]],
+    max_retries: int = FIRST_TOKEN_MAX_RETRIES,
+    on_http_error: Optional[Callable[[int, str], Exception]] = None,
+) -> Any:
+    """
+    Non-streaming collection with automatic retry on connection drops and timeouts.
+
+    Retries when:
+    - RemoteProtocolError: Kiro API drops the connection mid-stream
+    - ReadError: Network read failure
+    - FirstTokenTimeoutError: Model didn't respond within timeout
+
+    Args:
+        make_request: Function to create new HTTP request (returns httpx.Response)
+        collect_fn: Function that collects response and returns result dict.
+                    Called with the httpx.Response. Should raise on errors.
+        max_retries: Maximum number of retry attempts
+        on_http_error: Optional callback for HTTP errors (status_code, error_text) -> Exception
+
+    Returns:
+        Result from collect_fn
+
+    Raises:
+        Exception: If all retries fail or HTTP error occurs
+    """
+    last_error: Optional[Exception] = None
+    response: Optional[httpx.Response] = None
+
+    for attempt in range(max_retries):
+        try:
+            response = await make_request()
+
+            if response.status_code != 200:
+                try:
+                    await response.aread()
+                    error_text = response.text
+                except Exception:
+                    error_text = "Unknown error"
+                finally:
+                    try:
+                        await response.aclose()
+                    except Exception:
+                        pass
+
+                logger.error(f"Error from Kiro API: {response.status_code} - {error_text}")
+
+                if on_http_error:
+                    raise on_http_error(response.status_code, error_text)
+                else:
+                    raise Exception(f"Upstream API error ({response.status_code}): {error_text}")
+
+            result = await collect_fn(response)
+            try:
+                await response.aclose()
+            except Exception:
+                pass
+            return result
+
+        except FirstTokenTimeoutError as e:
+            last_error = e
+            logger.warning(
+                f"[FirstTokenTimeout] Attempt {attempt + 1}/{max_retries} failed - "
+                f"model did not respond"
+            )
+            if response:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            continue
+
+        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+            last_error = e
+            error_msg = str(e) if str(e) else "(empty message)"
+            logger.warning(
+                f"[ConnectionDrop] Attempt {attempt + 1}/{max_retries} failed - "
+                f"upstream connection dropped: {error_msg}"
+            )
+            if response:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            continue
+
+        except Exception as e:
+            if response:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            raise
+
+    error_type_name = type(last_error).__name__ if last_error else "Unknown"
+    logger.error(
+        f"[CollectRetry] All {max_retries} attempts exhausted - "
+        f"last error: [{error_type_name}] {last_error}"
+    )
+    raise Exception(
+        f"Request failed after {max_retries} attempts "
+        f"(last error: [{error_type_name}] {last_error}). "
+        "Please try again."
+    )

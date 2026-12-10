@@ -34,7 +34,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from loguru import logger
 
-from kiro.config import PROXY_API_KEY, PROFILE_ARN
+from kiro.config import PROXY_API_KEY, PROFILE_ARN, FIRST_TOKEN_MAX_RETRIES
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicCountTokensRequest,
@@ -50,6 +50,7 @@ from kiro.streaming_anthropic import (
     collect_anthropic_response,
     stream_with_first_token_retry_anthropic,
 )
+from kiro.streaming_core import collect_with_retry
 from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
@@ -252,7 +253,11 @@ async def messages(
     # WebSearch Support - Path B: Auto-Injection (MCP Tool Emulation)
     # ==============================================================================
     
-    # Auto-inject web_search tool if enabled (Path B - MCP emulation)
+    # Auto-inject web_search tool if enabled (Path B - MCP emulation).
+    # Only calls to the tool WE injected are intercepted. If the client sent its
+    # own web_search tool, the call is passed back as a normal tool_use so the
+    # client runs it and the agent loop continues.
+    intercept_web_search = False
     if WEB_SEARCH_ENABLED:
         if request_data.tools is None:
             request_data.tools = []
@@ -277,6 +282,7 @@ async def messages(
                 }
             )
             request_data.tools.append(web_search_tool)
+            intercept_web_search = True
             logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
     
     # ==============================================================================
@@ -457,6 +463,7 @@ async def messages(
                                     request_messages=messages_for_tokenizer,
                                     request_tools=tools_for_tokenizer,
                                     request_system=system_for_tokenizer,
+                                    intercept_web_search=intercept_web_search,
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -496,17 +503,34 @@ async def messages(
                         )
                     
                     else:
-                        # Non-streaming mode
-                        anthropic_response = await collect_anthropic_response(
-                            response,
-                            request_data.model,
-                            model_cache,
-                            auth_manager,
-                            request_messages=messages_for_tokenizer,
-                            request_tools=tools_for_tokenizer,
-                            request_system=system_for_tokenizer,
+                        # Non-streaming mode - collect with retry on connection drops
+                        async def make_retry_request():
+                            return await http_client.request_with_retry(
+                                "POST", url, kiro_payload, stream=True
+                            )
+                        
+                        async def collect_fn(resp):
+                            return await collect_anthropic_response(
+                                resp,
+                                request_data.model,
+                                model_cache,
+                                auth_manager,
+                                request_messages=messages_for_tokenizer,
+                                request_tools=tools_for_tokenizer,
+                                request_system=system_for_tokenizer,
+                            )
+                        
+                        anthropic_response = await collect_with_retry(
+                            make_request=make_retry_request,
+                            collect_fn=collect_fn,
+                            max_retries=FIRST_TOKEN_MAX_RETRIES,
                         )
                         
+                        # Close the initial response if still open
+                        try:
+                            await response.aclose()
+                        except Exception:
+                            pass
                         await http_client.close()
                         logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
                         
@@ -815,6 +839,7 @@ async def messages(
                         request_messages=messages_for_tokenizer,
                         request_tools=tools_for_tokenizer,
                         request_system=system_for_tokenizer,
+                        intercept_web_search=intercept_web_search,
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -855,17 +880,35 @@ async def messages(
             )
         
         else:
-            # Non-streaming mode - collect entire response
-            anthropic_response = await collect_anthropic_response(
-                response,
-                request_data.model,
-                model_cache,
-                auth_manager,
-                request_messages=messages_for_tokenizer,
-                request_tools=tools_for_tokenizer,
-                request_system=system_for_tokenizer,
+            # Non-streaming mode - collect entire response with retry on connection drops
+            
+            async def make_retry_request():
+                return await http_client.request_with_retry(
+                    "POST", url, kiro_payload, stream=True
+                )
+            
+            async def collect_fn(resp):
+                return await collect_anthropic_response(
+                    resp,
+                    request_data.model,
+                    model_cache,
+                    auth_manager,
+                    request_messages=messages_for_tokenizer,
+                    request_tools=tools_for_tokenizer,
+                    request_system=system_for_tokenizer,
+                )
+            
+            anthropic_response = await collect_with_retry(
+                make_request=make_retry_request,
+                collect_fn=collect_fn,
+                max_retries=FIRST_TOKEN_MAX_RETRIES,
             )
             
+            # Close the initial response if still open
+            try:
+                await response.aclose()
+            except Exception:
+                pass
             await http_client.close()
             
             logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")

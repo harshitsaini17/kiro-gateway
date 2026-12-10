@@ -1757,3 +1757,407 @@ class TestThinkingParameter:
         print(f"Comparing thinking: got={request.thinking}")
         assert request.thinking is not None
         assert request.thinking["type"] == "disabled"
+
+
+# ==================================================================================================
+# Tests for System Role Message Extraction (Claude Code compatibility)
+# ==================================================================================================
+
+class TestSystemRoleMessageExtraction:
+    """
+    Tests for extracting system role messages from the messages array.
+    
+    Claude Code and some other clients send system prompts as messages with
+    role="system" inside the messages array, instead of using the top-level
+    system field. The gateway must extract these into the top-level system field.
+    """
+    
+    def test_system_role_message_with_string_content_extracted(self):
+        """
+        What it does: Extracts a system role message with string content.
+        Purpose: Ensure the most common case (string content) works correctly.
+        """
+        print("Setup: Creating request with system role message (string content)...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system == "You are a helpful assistant."
+        assert len(request.messages) == 1
+        assert request.messages[0].role == "user"
+        assert request.messages[0].content == "Hello!"
+    
+    def test_system_role_message_with_list_content_extracted(self):
+        """
+        What it does: Extracts a system role message with list content blocks.
+        Purpose: Ensure content blocks (text type) are properly extracted.
+        """
+        print("Setup: Creating request with system role message (list content)...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": [{"type": "text", "text": "System instruction here"}]},
+                {"role": "user", "content": "Hi"},
+            ]
+        )
+        
+        assert request.system == "System instruction here"
+        assert len(request.messages) == 1
+        assert request.messages[0].role == "user"
+    
+    def test_multiple_system_role_messages_merged(self):
+        """
+        What it does: Merges multiple system role messages into one system field.
+        Purpose: Ensure multiple system messages are joined with double newlines.
+        """
+        print("Setup: Creating request with multiple system role messages...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": "First system message."},
+                {"role": "system", "content": "Second system message."},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system == "First system message.\n\nSecond system message."
+        assert len(request.messages) == 1
+        assert request.messages[0].role == "user"
+    
+    def test_system_role_merged_with_existing_top_level_system(self):
+        """
+        What it does: Merges system role messages with existing top-level system field.
+        Purpose: Ensure both sources of system prompt are combined correctly.
+        """
+        print("Setup: Creating request with both top-level system and system role message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            system="Existing system prompt.",
+            messages=[
+                {"role": "system", "content": "Additional system instruction."},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system == "Existing system prompt.\n\nAdditional system instruction."
+        assert len(request.messages) == 1
+    
+    def test_system_role_with_list_content_merged_with_existing_system(self):
+        """
+        What it does: Merges list-content system role message with existing string system.
+        Purpose: Ensure mixed formats (string + list blocks) merge correctly.
+        """
+        print("Setup: Creating request with string system and list-content system role...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            system="Base prompt.",
+            messages=[
+                {"role": "system", "content": [
+                    {"type": "text", "text": "Block 1"},
+                    {"type": "text", "text": "Block 2"},
+                ]},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system == "Base prompt.\n\nBlock 1\nBlock 2"
+        assert len(request.messages) == 1
+    
+    def test_system_role_message_removed_from_messages(self):
+        """
+        What it does: Verifies system role messages are removed from messages array.
+        Purpose: Ensure no system role messages remain in the messages list.
+        """
+        print("Setup: Creating request with system and user messages...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": "System msg"},
+                {"role": "user", "content": "User msg"},
+                {"role": "assistant", "content": "Assistant msg"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        )
+        
+        roles = [msg.role for msg in request.messages]
+        assert "system" not in roles
+        assert roles == ["user", "assistant", "user"]
+    
+    def test_no_system_role_messages_passes_through(self):
+        """
+        What it does: Verifies requests without system role messages work normally.
+        Purpose: Ensure the validator doesn't break normal requests.
+        """
+        print("Setup: Creating request without system role messages...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "user", "content": "Hello!"},
+                {"role": "assistant", "content": "Hi there!"},
+            ]
+        )
+        
+        assert request.system is None
+        assert len(request.messages) == 2
+    
+    def test_system_role_with_empty_content_ignored(self):
+        """
+        What it does: System role message with empty content is ignored.
+        Purpose: Ensure empty system messages don't create empty system prompts.
+        """
+        print("Setup: Creating request with empty system role message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": ""},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system is None
+        assert len(request.messages) == 1
+    
+    def test_system_role_with_none_content_ignored(self):
+        """
+        What it does: System role message with None content is ignored.
+        Purpose: Ensure None content doesn't crash or create system prompt.
+        """
+        print("Setup: Creating request with None content system role message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": None},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system is None
+        assert len(request.messages) == 1
+    
+    def test_system_role_with_empty_list_content_ignored(self):
+        """
+        What it does: System role message with empty list content is ignored.
+        Purpose: Ensure empty content block lists don't create system prompts.
+        """
+        print("Setup: Creating request with empty list content system role message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": []},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system is None
+        assert len(request.messages) == 1
+    
+    def test_system_role_at_end_of_messages(self):
+        """
+        What it does: System role message at the end of messages array is extracted.
+        Purpose: Ensure position in array doesn't matter.
+        """
+        print("Setup: Creating request with system role at end...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "user", "content": "Hello!"},
+                {"role": "system", "content": "Late system message."},
+            ]
+        )
+        
+        assert request.system == "Late system message."
+        assert len(request.messages) == 1
+        assert request.messages[0].role == "user"
+    
+    def test_system_role_interleaved_with_conversation(self):
+        """
+        What it does: System role messages interleaved with user/assistant are extracted.
+        Purpose: Ensure system messages at any position are handled.
+        """
+        print("Setup: Creating request with interleaved system messages...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": "System 1"},
+                {"role": "user", "content": "Hello!"},
+                {"role": "assistant", "content": "Hi!"},
+                {"role": "system", "content": "System 2"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        )
+        
+        assert request.system == "System 1\n\nSystem 2"
+        assert len(request.messages) == 3
+        roles = [msg.role for msg in request.messages]
+        assert roles == ["user", "assistant", "user"]
+    
+    def test_only_system_role_messages_no_user_messages_raises(self):
+        """
+        What it does: Request with only system messages and no user/assistant raises.
+        Purpose: Ensure validation still requires at least one non-system message.
+        """
+        print("Setup: Attempting to create request with only system messages...")
+        
+        with pytest.raises(ValidationError) as exc_info:
+            AnthropicMessagesRequest(
+                model="claude-sonnet-4.5",
+                max_tokens=1024,
+                messages=[
+                    {"role": "system", "content": "Only system"},
+                ]
+            )
+        
+        assert exc_info.value is not None
+    
+    def test_system_role_with_text_blocks_and_non_text_blocks(self):
+        """
+        What it does: Extracts only text blocks from system content list.
+        Purpose: Ensure non-text blocks (images, etc.) are ignored in system extraction.
+        """
+        print("Setup: Creating request with mixed content blocks in system message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                {"role": "system", "content": [
+                    {"type": "text", "text": "Real instruction"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "abc"}},
+                ]},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert "Real instruction" in request.system
+        assert len(request.messages) == 1
+    
+    def test_existing_top_level_system_as_list_blocks_merged(self):
+        """
+        What it does: Merges system role message with existing top-level system (list format).
+        Purpose: Ensure existing list-format system prompts are properly extracted and merged.
+        """
+        print("Setup: Creating request with list system and system role message...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            system=[
+                {"type": "text", "text": "List system prompt."},
+                {"type": "text", "text": "Second block."},
+            ],
+            messages=[
+                {"role": "system", "content": "Additional instruction."},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert "List system prompt." in request.system
+        assert "Second block." in request.system
+        assert "Additional instruction." in request.system
+        assert len(request.messages) == 1
+    
+    def test_anthropic_message_objects_in_messages_work(self):
+        """
+        What it does: AnthropicMessage objects (not dicts) in messages still work.
+        Purpose: Ensure the validator handles pre-constructed AnthropicMessage objects.
+        """
+        print("Setup: Creating request with AnthropicMessage objects...")
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(role="user", content="Hello!"),
+                AnthropicMessage(role="assistant", content="Hi!"),
+            ]
+        )
+        
+        assert len(request.messages) == 2
+        assert request.messages[0].role == "user"
+        assert request.messages[1].role == "assistant"
+
+
+class TestCountTokensSystemRoleExtraction:
+    """
+    Tests for system role message extraction in AnthropicCountTokensRequest.
+    """
+    
+    def test_system_role_extracted_in_count_tokens(self):
+        """
+        What it does: Extracts system role message in count_tokens request.
+        Purpose: Ensure the same extraction logic works for count_tokens endpoint.
+        """
+        from kiro.models_anthropic import AnthropicCountTokensRequest
+        
+        print("Setup: Creating count_tokens request with system role message...")
+        request = AnthropicCountTokensRequest(
+            model="claude-sonnet-4.5",
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system == "You are helpful."
+        assert len(request.messages) == 1
+        assert request.messages[0].role == "user"
+    
+    def test_no_system_role_in_count_tokens_works(self):
+        """
+        What it does: count_tokens request without system role messages works normally.
+        Purpose: Ensure normal requests aren't affected.
+        """
+        from kiro.models_anthropic import AnthropicCountTokensRequest
+        
+        print("Setup: Creating count_tokens request without system role...")
+        request = AnthropicCountTokensRequest(
+            model="claude-sonnet-4.5",
+            messages=[
+                {"role": "user", "content": "Hello!"},
+            ]
+        )
+        
+        assert request.system is None
+        assert len(request.messages) == 1
+
+
+class TestServerToolHistoryBlocks:
+    """
+    Regression: the gateway emits server_tool_use + web_search_tool_result
+    blocks, but rejected them with a ~13 KB 422 validation error when the
+    client sent them back in assistant history on the next turn.
+    """
+
+    def test_request_with_web_search_history_validates(self):
+        from kiro.models_anthropic import AnthropicMessagesRequest
+        req = AnthropicMessagesRequest(
+            model="claude-sonnet-4.5",
+            max_tokens=100,
+            messages=[
+                {"role": "user", "content": "rust version?"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "rust"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                        {"type": "web_search_result", "title": "Rust 1.99", "url": "https://x",
+                         "encrypted_content": "Rust 1.99 released", "page_age": None}
+                    ]},
+                    {"type": "text", "text": "Rust 1.99"},
+                ]},
+                {"role": "user", "content": "thanks"},
+            ],
+        )
+        blocks = req.messages[1].content
+        assert [b.type for b in blocks] == ["server_tool_use", "web_search_tool_result", "text"]

@@ -157,6 +157,57 @@ class TestDebugLoggerMiddlewareEndpointFiltering:
                 
                 print("Verifying prepare_new_request was called...")
                 mock_logger.prepare_new_request.assert_called_once()
+    
+    @pytest.mark.asyncio
+    async def test_processes_responses_endpoint(self):
+        """
+        What it does: Verifies that middleware processes /v1/responses.
+        Purpose: Ensure the OpenAI Responses endpoint (used by Codex CLI) is logged,
+                 so upstream 400 "Improperly formed request" failures are debuggable.
+        """
+        print("Setup: Creating mock request for /v1/responses...")
+        
+        with patch('kiro.debug_middleware.DEBUG_MODE', 'all'):
+            from kiro.debug_middleware import DebugLoggerMiddleware
+            
+            middleware = DebugLoggerMiddleware(app=MagicMock())
+            
+            mock_request = MagicMock(spec=Request)
+            mock_request.url.path = "/v1/responses"
+            mock_request.body = AsyncMock(return_value=b'{"model": "gpt-5.6-sol"}')
+            
+            mock_response = MagicMock(spec=Response)
+            mock_call_next = AsyncMock(return_value=mock_response)
+            
+            with patch('kiro.debug_logger.debug_logger') as mock_logger:
+                print("Action: Calling dispatch for /v1/responses...")
+                await middleware.dispatch(mock_request, mock_call_next)
+                
+                print("Verifying prepare_new_request was called...")
+                mock_logger.prepare_new_request.assert_called_once()
+                
+                print("Verifying log_request_body was called...")
+                mock_logger.log_request_body.assert_called_once_with(
+                    b'{"model": "gpt-5.6-sol"}'
+                )
+    
+    def test_logged_endpoints_covers_every_generation_route(self):
+        """
+        What it does: Verifies LOGGED_ENDPOINTS lists all generation endpoints.
+        Purpose: Prevent a new API surface from being added without debug logging,
+                 which makes upstream failures impossible to diagnose.
+        """
+        print("Setup: Importing LOGGED_ENDPOINTS...")
+        from kiro.debug_middleware import LOGGED_ENDPOINTS
+        
+        expected = {
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/responses",
+        }
+        
+        print(f"Comparing endpoints: Expected {sorted(expected)}, Got {sorted(LOGGED_ENDPOINTS)}")
+        assert expected <= LOGGED_ENDPOINTS
 
 
 class TestDebugLoggerMiddlewareModeHandling:

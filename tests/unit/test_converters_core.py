@@ -11,6 +11,7 @@ Tests for shared conversion logic used by both OpenAI and Anthropic adapters:
 - Thinking tag injection
 """
 
+import json
 import os
 import pytest
 from unittest.mock import patch
@@ -2556,6 +2557,172 @@ class TestEnsureAssistantBeforeToolResults:
         assert len(result) == 1
         assert result[0].tool_results is None
         assert stripped is True
+    
+    def test_preserves_batched_tool_results_for_one_assistant_turn(self):
+        """
+        What it does: Verifies every tool_result survives when a client sends them
+                      as several consecutive user messages.
+        Purpose: Kiro rejects a request whose toolUses are not all answered. Only
+                 checking the immediate predecessor discarded all but the first
+                 tool_result, producing N toolUses against 1 toolResult.
+        """
+        print("Setup: One assistant turn with 3 tool_calls, answered by 3 separate user messages...")
+        messages = [
+            UnifiedMessage(role="user", content="Run the checks"),
+            UnifiedMessage(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {"id": f"call_{i}", "type": "function",
+                     "function": {"name": "shell", "arguments": "{}"}}
+                    for i in range(3)
+                ]
+            ),
+        ]
+        for i in range(3):
+            messages.append(UnifiedMessage(
+                role="user",
+                content="",
+                tool_results=[{
+                    "type": "tool_result",
+                    "tool_use_id": f"call_{i}",
+                    "content": f"result {i}"
+                }]
+            ))
+        
+        print("Action: Processing messages...")
+        result, stripped = ensure_assistant_before_tool_results(messages)
+        
+        surviving = [
+            tr["tool_use_id"]
+            for msg in result
+            for tr in (msg.tool_results or [])
+        ]
+        print(f"Comparing surviving tool_results: Expected 3, Got {len(surviving)} ({surviving})")
+        assert surviving == ["call_0", "call_1", "call_2"]
+        
+        print("Verifying nothing was converted to text...")
+        assert stripped is False
+    
+    def test_preserves_batched_results_for_consecutive_assistant_calls(self):
+        """
+        What it does: Verifies pairing survives when the assistant's tool_calls
+                      themselves arrive as consecutive assistant messages.
+        Purpose: Codex CLI emits one function_call per item, then batches the
+                 outputs. Both sides of the exchange are split across messages.
+        """
+        print("Setup: 3 consecutive assistant tool_calls, then 3 consecutive user results...")
+        messages = [UnifiedMessage(role="user", content="go")]
+        for i in range(3):
+            messages.append(UnifiedMessage(
+                role="assistant",
+                content="",
+                tool_calls=[{
+                    "id": f"call_{i}", "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"}
+                }]
+            ))
+        for i in range(3):
+            messages.append(UnifiedMessage(
+                role="user",
+                content="",
+                tool_results=[{
+                    "type": "tool_result",
+                    "tool_use_id": f"call_{i}",
+                    "content": f"out {i}"
+                }]
+            ))
+        
+        print("Action: Processing messages...")
+        result, stripped = ensure_assistant_before_tool_results(messages)
+        
+        surviving = [
+            tr["tool_use_id"]
+            for msg in result
+            for tr in (msg.tool_results or [])
+        ]
+        print(f"Comparing surviving tool_results: Expected 3, Got {len(surviving)} ({surviving})")
+        assert sorted(surviving) == ["call_0", "call_1", "call_2"]
+        assert stripped is False
+    
+    def test_still_strips_result_referencing_uncalled_id_within_batch(self):
+        """
+        What it does: Verifies a tool_result whose ID was never called is still
+                      converted to text, even inside a valid batch run.
+        Purpose: The backwards walk must not become permissive - unmatched IDs
+                 would leave Kiro with a toolResult for a toolUse that never existed.
+        """
+        print("Setup: Valid batch plus one result referencing an uncalled ID...")
+        messages = [
+            UnifiedMessage(role="user", content="go"),
+            UnifiedMessage(
+                role="assistant",
+                content="",
+                tool_calls=[{
+                    "id": "call_real", "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"}
+                }]
+            ),
+            UnifiedMessage(
+                role="user", content="",
+                tool_results=[{"type": "tool_result", "tool_use_id": "call_real",
+                               "content": "ok"}]
+            ),
+            UnifiedMessage(
+                role="user", content="",
+                tool_results=[{"type": "tool_result", "tool_use_id": "call_ghost",
+                               "content": "phantom"}]
+            ),
+        ]
+        
+        print("Action: Processing messages...")
+        result, stripped = ensure_assistant_before_tool_results(messages)
+        
+        surviving = [
+            tr["tool_use_id"]
+            for msg in result
+            for tr in (msg.tool_results or [])
+        ]
+        print(f"Comparing surviving tool_results: Expected ['call_real'], Got {surviving}")
+        assert surviving == ["call_real"]
+        
+        print("Verifying the phantom result was converted to text...")
+        assert stripped is True
+        assert "phantom" in extract_text_content(result[3].content)
+    
+    def test_plain_user_message_ends_the_batch_run(self):
+        """
+        What it does: Verifies a normal user message terminates the answer run, so
+                      later tool_results are not matched against an older turn.
+        Purpose: Ensure the backwards walk respects conversation boundaries instead
+                 of scanning the whole history for any matching tool_call.
+        """
+        print("Setup: Assistant turn, then a plain user message, then a stale tool_result...")
+        messages = [
+            UnifiedMessage(role="user", content="go"),
+            UnifiedMessage(
+                role="assistant",
+                content="",
+                tool_calls=[{
+                    "id": "call_old", "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"}
+                }]
+            ),
+            UnifiedMessage(role="user", content="never mind, do something else"),
+            UnifiedMessage(
+                role="user", content="",
+                tool_results=[{"type": "tool_result", "tool_use_id": "call_old",
+                               "content": "stale output"}]
+            ),
+        ]
+        
+        print("Action: Processing messages...")
+        result, stripped = ensure_assistant_before_tool_results(messages)
+        
+        print("Verifying the stale tool_result was converted to text...")
+        assert result[3].tool_results is None
+        assert stripped is True
+        assert "stale output" in extract_text_content(result[3].content)
 
 
 # ==================================================================================================
@@ -6455,3 +6622,147 @@ class TestBuildKiroPayloadWithThinkingConfig:
         print(f"Checking for <max_thinking_length>7000</max_thinking_length> in content...")
         assert "<max_thinking_length>7000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+# ==================================================================================================
+# Tests for per-model fake reasoning gating
+# ==================================================================================================
+
+class TestFakeReasoningModelGating:
+    """
+    Tests that thinking tag injection is skipped for models which refuse it.
+
+    Background: claude-opus-5.5 responds to injected <thinking_mode> tags with
+    HTTP 200, an empty body, and a metadata refusal
+    ({"category": "REASONING_EXTRACTION", "stopReason": "CONTENT_FILTERED"}).
+    Both the user message tags AND the system prompt legitimization text must be
+    suppressed for such models, otherwise the refusal still triggers.
+    """
+
+    def _build(self, model_id: str, system_prompt: str = "You are helpful."):
+        """Build a payload for the given model with thinking enabled."""
+        messages = [UnifiedMessage(role="user", content="What is 2+2?")]
+        return build_kiro_payload(
+            messages=messages,
+            system_prompt=system_prompt,
+            model_id=model_id,
+            tools=None,
+            conversation_id="test-conv-gating",
+            profile_arn="arn:aws:test",
+            thinking_config=ThinkingConfig(enabled=True, budget_tokens=4000),
+        )
+
+    def _content(self, result) -> str:
+        return result.payload["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+
+    def test_incompatible_model_gets_no_thinking_tags_in_content(self):
+        """
+        What it does: Verifies opus-5.5 payload content has no thinking tags.
+        Purpose: Injecting them makes Kiro return an empty CONTENT_FILTERED response.
+        """
+        print("Action: Building payload for claude-opus-5.5...")
+        content = self._content(self._build("claude-opus-5.5"))
+
+        print(f"Content starts with: {content[:80]!r}")
+        print("Checking no thinking tags present...")
+        assert "<thinking_mode>" not in content
+        assert "<max_thinking_length>" not in content
+        assert "<thinking_instruction>" not in content
+
+        print("Checking the user's actual message survived...")
+        assert "What is 2+2?" in content
+
+    def test_incompatible_model_gets_no_legitimization_in_system_prompt(self):
+        """
+        What it does: Verifies the 'Extended Thinking Mode' section is omitted.
+        Purpose: The legitimization text alone still trips the model's refusal,
+                 so it must be suppressed together with the tags.
+        """
+        print("Action: Building payload for claude-opus-5.5...")
+        result = self._build("claude-opus-5.5")
+        full_payload = json.dumps(result.payload)
+
+        print("Checking 'Extended Thinking Mode' absent from entire payload...")
+        assert "Extended Thinking Mode" not in full_payload
+        assert "<thinking_mode>" not in full_payload
+
+    def test_compatible_model_still_gets_thinking_tags(self):
+        """
+        What it does: Verifies opus-5 keeps its injected thinking tags.
+        Purpose: The gate must not regress fake reasoning for unaffected models.
+        """
+        print("Action: Building payload for claude-opus-5...")
+        content = self._content(self._build("claude-opus-5"))
+
+        print("Checking thinking tags are present...")
+        assert "<thinking_mode>enabled</thinking_mode>" in content
+        assert "<max_thinking_length>4000</max_thinking_length>" in content
+
+    def test_compatible_model_still_gets_legitimization(self):
+        """
+        What it does: Verifies opus-5 keeps the system prompt legitimization.
+        Purpose: Confirms the gate is per-model, not a global disable.
+        """
+        print("Action: Building payload for claude-opus-5...")
+        full_payload = json.dumps(self._build("claude-opus-5").payload)
+
+        print("Checking 'Extended Thinking Mode' present...")
+        assert "Extended Thinking Mode" in full_payload
+
+    def test_dash_spelling_of_incompatible_model_is_gated(self):
+        """
+        What it does: Verifies claude-opus-5-5 (dash form) is also gated.
+        Purpose: Clients send dash spellings; normalization must happen before
+                 the registry lookup or the bug returns for that spelling.
+        """
+        print("Action: Building payload for claude-opus-5-5...")
+        full_payload = json.dumps(self._build("claude-opus-5-5").payload)
+
+        print("Checking no thinking tags anywhere in payload...")
+        assert "<thinking_mode>" not in full_payload
+        assert "Extended Thinking Mode" not in full_payload
+
+    def test_sonnet_5_5_is_gated_in_payload(self):
+        """
+        What it does: Verifies sonnet-5.5 payloads carry no thinking artifacts.
+        Purpose: sonnet-5.5 is in the default registry; injection makes it end
+                 turns without answer text.
+        """
+        print("Action: Building payload for claude-sonnet-5.5...")
+        full_payload = json.dumps(self._build("claude-sonnet-5.5").payload)
+
+        print("Checking no thinking tags or legitimization text...")
+        assert "<thinking_mode>" not in full_payload
+        assert "Extended Thinking Mode" not in full_payload
+
+    def test_gating_preserves_empty_system_prompt_handling(self):
+        """
+        What it does: Verifies gating works when there is no system prompt.
+        Purpose: Guards against None/empty concatenation errors on the gated path.
+        """
+        print("Action: Building payload for opus-5.5 with empty system prompt...")
+        result = self._build("claude-opus-5.5", system_prompt="")
+        content = self._content(result)
+
+        print("Checking user content intact and no tags injected...")
+        assert "What is 2+2?" in content
+        assert "<thinking_mode>" not in content
+
+    def test_gated_model_with_thinking_disabled_is_also_clean(self):
+        """
+        What it does: Verifies an explicitly-disabled request stays clean too.
+        Purpose: Both disable paths (client-side and model-gate) must agree.
+        """
+        print("Action: Building opus-5.5 payload with thinking disabled...")
+        messages = [UnifiedMessage(role="user", content="Hi")]
+        result = build_kiro_payload(
+            messages=messages,
+            system_prompt="You are helpful.",
+            model_id="claude-opus-5.5",
+            tools=None,
+            conversation_id="test-conv",
+            profile_arn="arn:aws:test",
+            thinking_config=ThinkingConfig(enabled=False),
+        )
+
+        print("Checking payload has no thinking artifacts...")
+        assert "<thinking_mode>" not in json.dumps(result.payload)

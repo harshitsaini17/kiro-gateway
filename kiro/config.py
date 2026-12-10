@@ -27,7 +27,7 @@ Loads environment variables and provides typed access to them.
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -278,10 +278,19 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
     {"modelId": "claude-sonnet-4"},
     {"modelId": "claude-sonnet-4.5"},
     {"modelId": "claude-sonnet-4.6"},
+    {"modelId": "claude-sonnet-5"},
+    {"modelId": "claude-sonnet-5.5"},
     {"modelId": "claude-haiku-4.5"},
+    {"modelId": "claude-haiku-5.5"},
     {"modelId": "claude-opus-4.5"},
     {"modelId": "claude-opus-4.6"},
     {"modelId": "claude-opus-4.7"},
+    {"modelId": "claude-opus-4.8"},
+    {"modelId": "claude-opus-5"},
+    {"modelId": "claude-opus-5.5"},
+    {"modelId": "gpt-5.6-sol"},
+    {"modelId": "gpt-5.6-terra"},
+    {"modelId": "gpt-5.6-luna"},
     {"modelId": "deepseek-3.2"},
     {"modelId": "glm-5"},
     {"modelId": "minimax-m2.1"},
@@ -476,6 +485,43 @@ FAKE_REASONING_OPEN_TAGS: List[str] = ["<thinking>", "<think>", "<reasoning>", "
 # Lower values = faster first token, but may miss tags with leading whitespace.
 # Default: 30 characters (enough for longest tag + some whitespace)
 FAKE_REASONING_INITIAL_BUFFER_SIZE: int = int(os.getenv("FAKE_REASONING_INITIAL_BUFFER_SIZE", "20"))
+
+# Models that REFUSE injected thinking tags.
+#
+# Fake reasoning works by injecting <thinking_mode> tags into the user message plus
+# a system prompt section legitimizing them. Some models treat that as an attempt to
+# extract their reasoning and refuse the whole turn. Kiro then returns HTTP 200 with
+# an EMPTY body and a refusal in the metadata event:
+#   {"stopDetails":{"refusal":{"category":"REASONING_EXTRACTION",...}},
+#    "stopReason":"CONTENT_FILTERED"}
+# To the client this looks like a silently broken gateway.
+#
+# For models listed here the gateway skips thinking tag injection entirely, so they
+# answer normally (without fake reasoning). Everything else is unaffected.
+#
+# Known affected models:
+# - claude-opus-5.5: verified to return CONTENT_FILTERED/REASONING_EXTRACTION with
+#   injection, and correct responses without it.
+# - claude-sonnet-5.5: with injection it often spends the turn deliberating about
+#   whether the tags are legitimate and ends without a text block (empty answer,
+#   ~1 in 8 runs at max_tokens=1024, most runs at small budgets). Without
+#   injection it answered reliably.
+#
+# Names are normalized before lookup, so "claude-opus-5-5" matches "claude-opus-5.5".
+#
+# IMPORTANT: Setting the FAKE_REASONING_INCOMPATIBLE_MODELS env var REPLACES this
+# default list (comma-separated), it does not extend it. Listing a model here is
+# required for that model to work at all, so only override if you know what you are
+# doing - e.g. set it to an empty string if Kiro fixes this server-side.
+_FAKE_REASONING_INCOMPATIBLE_RAW: str = os.getenv("FAKE_REASONING_INCOMPATIBLE_MODELS", "")
+if _FAKE_REASONING_INCOMPATIBLE_RAW.strip():
+    FAKE_REASONING_INCOMPATIBLE_MODELS: Set[str] = {
+        name.strip().lower()
+        for name in _FAKE_REASONING_INCOMPATIBLE_RAW.split(",")
+        if name.strip()
+    }
+else:
+    FAKE_REASONING_INCOMPATIBLE_MODELS: Set[str] = {"claude-opus-5.5", "claude-sonnet-5.5"}
 
 
 # ==================================================================================================

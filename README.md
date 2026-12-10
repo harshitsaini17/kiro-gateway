@@ -1,5 +1,8 @@
 <div align="center">
 
+> **Credits:** This project is based on [jwadow/kiro-gateway](https://github.com/jwadow/kiro-gateway) by [@jwadow](https://github.com/jwadow) and its contributors. It keeps the original AGPL-3.0 license and full commit history, with additional changes on top (OpenAI Responses API support, model capability handling, streaming and converter fixes).
+
+
 # 👻 Kiro Gateway
 
 **Proxy gateway for Kiro API (Amazon Q Developer / AWS CodeWhisperer)**

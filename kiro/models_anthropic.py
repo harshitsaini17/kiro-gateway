@@ -162,6 +162,37 @@ class ImageContentBlock(BaseModel):
     source: Union[Base64ImageSource, URLImageSource]
 
 
+class ServerToolUseContentBlock(BaseModel):
+    """
+    Server-side tool call (e.g. web_search) in Anthropic format.
+
+    The gateway itself emits these for web_search (Path A and Path B), and
+    clients echo them back in assistant history on the next turn.
+    """
+
+    type: Literal["server_tool_use"] = "server_tool_use"
+    id: str
+    name: str
+    input: Dict[str, Any] = {}
+
+    model_config = {"extra": "allow"}
+
+
+class WebSearchToolResultContentBlock(BaseModel):
+    """
+    Result of a server-side web_search call in Anthropic format.
+
+    content is a list of web_search_result dicts (title, url,
+    encrypted_content, page_age) or an error object.
+    """
+
+    type: Literal["web_search_tool_result"] = "web_search_tool_result"
+    tool_use_id: str
+    content: Any = None
+
+    model_config = {"extra": "allow"}
+
+
 # Union type for all content blocks (including images and thinking)
 ContentBlock = Union[
     TextContentBlock,
@@ -170,6 +201,8 @@ ContentBlock = Union[
     ToolUseContentBlock,
     ToolResultContentBlock,
     ToolReferenceContentBlock,
+    ServerToolUseContentBlock,
+    WebSearchToolResultContentBlock,
 ]
 
 
@@ -313,6 +346,10 @@ class AnthropicMessagesRequest(BaseModel):
         metadata: Request metadata
     """
 
+    # Use a permissive type for pre-validation: system role messages may appear
+    # in the messages array (some clients like Claude Code do this). The
+    # model_validator below extracts them into the top-level system field
+    # before Pydantic validates the messages field.
     model: str
     messages: List[AnthropicMessage] = Field(min_length=1)
     max_tokens: int
@@ -339,6 +376,102 @@ class AnthropicMessagesRequest(BaseModel):
 
     model_config = {"extra": "allow"}
 
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_system_role_messages(cls, data: Any) -> Any:
+        """
+        Extract system role messages from the messages array.
+
+        Some clients (e.g., Claude Code) send system prompts as messages with
+        role="system" inside the messages array, instead of using the
+        top-level system field. The Anthropic Messages API spec requires
+        system to be a top-level field and messages to contain only
+        user/assistant roles.
+
+        This validator:
+        1. Finds all messages with role="system" in the messages array
+        2. Extracts their text content
+        3. Merges them into the top-level system field (preserving existing
+           system content)
+        4. Removes them from the messages array
+
+        Args:
+            data: Raw input data (dict or model)
+
+        Returns:
+            Modified data with system messages extracted from the messages array
+        """
+        if not isinstance(data, dict):
+            return data
+
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+
+        system_parts: List[str] = []
+        remaining_messages: List[Any] = []
+        has_system_messages = False
+
+        for msg in messages:
+            role = None
+            if isinstance(msg, dict):
+                role = msg.get("role")
+            elif hasattr(msg, "role"):
+                role = msg.role
+
+            if role == "system":
+                has_system_messages = True
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+                text = cls._extract_text_from_content(content)
+                if text:
+                    system_parts.append(text)
+            else:
+                remaining_messages.append(msg)
+
+        if not has_system_messages:
+            return data
+
+        if system_parts:
+            merged_system = "\n\n".join(system_parts)
+
+            existing_system = data.get("system")
+            if existing_system is not None:
+                existing_text = cls._extract_text_from_content(existing_system)
+                if existing_text:
+                    merged_system = f"{existing_text}\n\n{merged_system}"
+
+            data["system"] = merged_system
+
+        data["messages"] = remaining_messages
+        return data
+
+    @staticmethod
+    def _extract_text_from_content(content: Any) -> str:
+        """
+        Extract text from content that may be a string or list of blocks.
+
+        Args:
+            content: String, list of content blocks, or None
+
+        Returns:
+            Extracted text as a single string (empty if no text found)
+        """
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    parts.append(block)
+                elif hasattr(block, "type") and block.type == "text":
+                    parts.append(getattr(block, "text", ""))
+            return "\n".join(parts)
+        return str(content)
+
 
 class AnthropicCountTokensRequest(BaseModel):
     """
@@ -362,6 +495,65 @@ class AnthropicCountTokensRequest(BaseModel):
     tools: Optional[List[AnthropicTool]] = None
     
     model_config = {"extra": "allow"}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_system_role_messages(cls, data: Any) -> Any:
+        """
+        Extract system role messages from the messages array.
+
+        Same logic as AnthropicMessagesRequest._extract_system_role_messages.
+        See that method for full documentation.
+
+        Args:
+            data: Raw input data (dict or model)
+
+        Returns:
+            Modified data with system messages extracted from the messages array
+        """
+        if not isinstance(data, dict):
+            return data
+
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+
+        system_parts: List[str] = []
+        remaining_messages: List[Any] = []
+        has_system_messages = False
+
+        for msg in messages:
+            role = None
+            if isinstance(msg, dict):
+                role = msg.get("role")
+            elif hasattr(msg, "role"):
+                role = msg.role
+
+            if role == "system":
+                has_system_messages = True
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+                text = AnthropicMessagesRequest._extract_text_from_content(content)
+                if text:
+                    system_parts.append(text)
+            else:
+                remaining_messages.append(msg)
+
+        if not has_system_messages:
+            return data
+
+        if system_parts:
+            merged_system = "\n\n".join(system_parts)
+
+            existing_system = data.get("system")
+            if existing_system is not None:
+                existing_text = AnthropicMessagesRequest._extract_text_from_content(existing_system)
+                if existing_text:
+                    merged_system = f"{existing_text}\n\n{merged_system}"
+
+            data["system"] = merged_system
+
+        data["messages"] = remaining_messages
+        return data
 
 
 # ==================================================================================================

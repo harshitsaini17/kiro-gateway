@@ -68,11 +68,35 @@ def convert_anthropic_content_to_text(content: Any) -> str:
             if isinstance(block, dict):
                 if block.get("type") == "text":
                     text_parts.append(block.get("text", ""))
+                elif block.get("type") == "web_search_tool_result":
+                    text_parts.append(_web_search_result_to_text(block.get("content")))
             elif hasattr(block, "type") and block.type == "text":
                 text_parts.append(block.text)
+            elif hasattr(block, "type") and block.type == "web_search_tool_result":
+                text_parts.append(_web_search_result_to_text(getattr(block, "content", None)))
         return "".join(text_parts)
 
     return str(content) if content else ""
+
+
+def _web_search_result_to_text(results: Any) -> str:
+    """
+    Render a web_search_tool_result block as plain text.
+
+    Kiro has no server-tool blocks, so earlier search results must be kept in
+    the history as text or the model loses them on the next turn.
+    """
+    if not isinstance(results, list) or not results:
+        return ""
+    lines = ["\n<web_search_results>"]
+    for i, r in enumerate(results, 1):
+        if not isinstance(r, dict):
+            continue
+        lines.append(f"{i}. {r.get('title', '')}\n   URL: {r.get('url', '')}")
+        if r.get("encrypted_content"):
+            lines.append(f"   {r['encrypted_content']}")
+    lines.append("</web_search_results>\n")
+    return "\n".join(lines)
 
 
 def extract_system_prompt(system: Any) -> str:

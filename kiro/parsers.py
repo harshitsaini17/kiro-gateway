@@ -217,6 +217,9 @@ class AwsEventStreamParser:
     
     Supported event types:
     - content: Text content of response
+    - reasoning: Native model reasoning (reasoningContentEvent {"text": ...}),
+      used by models like claude-opus-4.8 that stream reasoning over a
+      dedicated channel instead of embedding <thinking> tags in content
     - tool_start: Start of tool call (name, toolUseId)
     - tool_input: Continuation of input for tool call
     - tool_stop: End of tool call
@@ -240,6 +243,7 @@ class AwsEventStreamParser:
     # Patterns for finding JSON events
     EVENT_PATTERNS = [
         ('{"content":', 'content'),
+        ('{"text":', 'reasoning'),
         ('{"name":', 'tool_start'),
         ('{"input":', 'tool_input'),
         ('{"stop":', 'tool_stop'),
@@ -318,6 +322,8 @@ class AwsEventStreamParser:
         """
         if event_type == 'content':
             return self._process_content_event(data)
+        elif event_type == 'reasoning':
+            return self._process_reasoning_event(data)
         elif event_type == 'tool_start':
             return self._process_tool_start_event(data)
         elif event_type == 'tool_input':
@@ -347,6 +353,29 @@ class AwsEventStreamParser:
         
         return {"type": "content", "data": content}
     
+    def _process_reasoning_event(self, data: dict) -> Optional[Dict[str, Any]]:
+        """
+        Processes a native reasoning content event.
+
+        Native reasoning models (e.g., claude-opus-4.8) stream their reasoning
+        over a dedicated reasoningContentEvent channel with {"text": ...}
+        payloads, instead of embedding <thinking> tags in the regular content
+        stream. The final event of a reasoning block carries {"signature": ...}
+        (no "text"), which is ignored here since we generate our own placeholder
+        signature for the Anthropic output format.
+
+        Args:
+            data: Parsed JSON event data
+
+        Returns:
+            Reasoning event dict, or None if there is no reasoning text
+        """
+        text = data.get('text', '')
+        if not text:
+            return None
+
+        return {"type": "reasoning", "data": text}
+
     def _process_tool_start_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes tool call start."""
         # Finalize previous tool call if exists

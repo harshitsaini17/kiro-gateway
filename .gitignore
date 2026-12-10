@@ -31,3 +31,6 @@ requests/
 .pytest_cache/
 .coverage
 htmlcov/
+# Local tooling config (contains keys)
+.opencode/
+.venv/

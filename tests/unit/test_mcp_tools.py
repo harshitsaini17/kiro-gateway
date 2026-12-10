@@ -253,6 +253,301 @@ class TestCallKiroMCPAPI:
 
 
 # ==================================================================================================
+# Tests for MCP Request Contract (profileArn + required headers)
+# ==================================================================================================
+
+def _build_mcp_success_mocks():
+    """
+    Build httpx mocks for a successful MCP web_search response.
+
+    Returns:
+        Tuple of (mock_client, mock_post) - mock_post exposes call_args for
+        inspecting the request body and headers that were actually sent.
+    """
+    payload = {
+        "id": "web_search_tooluse_abc_123_xyz",
+        "jsonrpc": "2.0",
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": json.dumps({
+                    "results": [{"title": "T", "url": "https://e.com", "snippet": "s"}],
+                    "totalResults": 1,
+                    "query": "q"
+                })
+            }],
+            "isError": False
+        }
+    }
+
+    mock_response = Mock()
+    mock_response.status_code = 200
+    mock_response.json = Mock(return_value=payload)
+
+    mock_post = AsyncMock(return_value=mock_response)
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value.post = mock_post
+    return mock_client, mock_post
+
+
+class TestMCPProfileArn:
+    """
+    Tests for profileArn in MCP requests.
+
+    Regression: Kiro MCP API rejected every web_search with HTTP 400
+    "profileArn is required for this request." because profileArn was never sent.
+    """
+
+    @pytest.mark.asyncio
+    async def test_profile_arn_sent_at_top_level(self, mock_auth_manager):
+        """
+        What it does: Verifies profileArn is included at the TOP LEVEL of the envelope.
+        Purpose: The API only reads profileArn from the top level; this is the fix
+                 for HTTP 400 "profileArn is required for this request."
+        """
+        print("Setup: Successful MCP response, auth manager with profile_arn...")
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            tool_use_id, results = await call_kiro_mcp_api("q", mock_auth_manager)
+
+        sent = mock_post.call_args.kwargs["json"]
+        print(f"Comparing: top-level profileArn = {sent.get('profileArn')}")
+        assert sent["profileArn"] == mock_auth_manager.profile_arn
+        assert results is not None
+
+    @pytest.mark.asyncio
+    async def test_profile_arn_not_placed_in_params(self, mock_auth_manager):
+        """
+        What it does: Verifies profileArn is NOT nested inside params/arguments.
+        Purpose: Guard against regressing to a placement the API ignores -
+                 params and params.arguments both still return HTTP 400.
+        """
+        print("Setup: Successful MCP response...")
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            await call_kiro_mcp_api("q", mock_auth_manager)
+
+        sent = mock_post.call_args.kwargs["json"]
+        print(f"Comparing: params keys = {list(sent['params'].keys())}")
+        assert "profileArn" not in sent["params"]
+        assert "profileArn" not in sent["params"]["arguments"]
+        # Envelope shape must stay intact
+        assert sent["jsonrpc"] == "2.0"
+        assert sent["method"] == "tools/call"
+        assert sent["params"]["name"] == "web_search"
+        assert sent["params"]["arguments"] == {"query": "q"}
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_config_profile_arn(self):
+        """
+        What it does: Verifies fallback to config PROFILE_ARN when credentials lack one.
+        Purpose: Mirrors the chat routes' resolution order
+                 (auth_manager.profile_arn or PROFILE_ARN).
+        """
+        print("Setup: Auth manager WITHOUT profile_arn, config PROFILE_ARN set...")
+        auth = MagicMock()
+        auth.profile_arn = None
+        auth.fingerprint = "fp123"
+        auth.q_host = "https://runtime.us-east-1.kiro.dev"
+        auth.get_access_token = AsyncMock(return_value="tok")
+
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            with patch("kiro.mcp_tools.PROFILE_ARN", "arn:aws:codewhisperer:us-east-1:999:profile/cfg"):
+                await call_kiro_mcp_api("q", auth)
+
+        sent = mock_post.call_args.kwargs["json"]
+        print(f"Comparing: profileArn = {sent.get('profileArn')}")
+        assert sent["profileArn"] == "arn:aws:codewhisperer:us-east-1:999:profile/cfg"
+
+    @pytest.mark.asyncio
+    async def test_omits_profile_arn_when_unavailable(self):
+        """
+        What it does: Verifies the key is omitted (not sent empty) when no ARN exists.
+        Purpose: Sending profileArn="" would be misleading; omitting it keeps the
+                 API's own error message meaningful.
+        """
+        print("Setup: No profile_arn anywhere...")
+        auth = MagicMock()
+        auth.profile_arn = None
+        auth.fingerprint = "fp123"
+        auth.q_host = "https://runtime.us-east-1.kiro.dev"
+        auth.get_access_token = AsyncMock(return_value="tok")
+
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            with patch("kiro.mcp_tools.PROFILE_ARN", ""):
+                await call_kiro_mcp_api("q", auth)
+
+        sent = mock_post.call_args.kwargs["json"]
+        print(f"Comparing: 'profileArn' in body = {'profileArn' in sent}")
+        assert "profileArn" not in sent
+
+
+class TestMCPHeaders:
+    """
+    Tests for MCP request headers.
+
+    Regression: even with a valid token and profileArn, the MCP endpoint returned
+    HTTP 403 "User is not authorized to make this call." because the Kiro IDE
+    User-Agent/fingerprint headers were missing.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sends_user_agent_with_fingerprint(self, mock_auth_manager):
+        """
+        What it does: Verifies User-Agent and x-amz-user-agent carry the fingerprint.
+        Purpose: These headers are required; without them the API returns HTTP 403.
+        """
+        print("Setup: Successful MCP response...")
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            await call_kiro_mcp_api("q", mock_auth_manager)
+
+        headers = mock_post.call_args.kwargs["headers"]
+        fp = mock_auth_manager.fingerprint
+        print(f"Comparing: User-Agent = {headers.get('User-Agent', '')[:60]}...")
+        assert "User-Agent" in headers
+        assert "x-amz-user-agent" in headers
+        assert fp in headers["User-Agent"]
+        assert fp in headers["x-amz-user-agent"]
+        assert "KiroIDE" in headers["User-Agent"]
+
+    @pytest.mark.asyncio
+    async def test_uses_json_content_type_not_amz(self, mock_auth_manager):
+        """
+        What it does: Verifies Content-Type is application/json for the JSON-RPC endpoint.
+        Purpose: /mcp is JSON-RPC, unlike the streaming chat service which uses
+                 application/x-amz-json-1.0 plus an x-amz-target header.
+        """
+        print("Setup: Successful MCP response...")
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            await call_kiro_mcp_api("q", mock_auth_manager)
+
+        headers = mock_post.call_args.kwargs["headers"]
+        print(f"Comparing: Content-Type = {headers.get('Content-Type')}")
+        assert headers["Content-Type"] == "application/json"
+        assert "x-amz-target" not in headers
+
+    @pytest.mark.asyncio
+    async def test_sends_authorization_bearer_token(self, mock_auth_manager):
+        """
+        What it does: Verifies the bearer token is forwarded.
+        Purpose: Ensure refactoring headers into a builder didn't drop auth.
+        """
+        print("Setup: Successful MCP response...")
+        mock_client, mock_post = _build_mcp_success_mocks()
+
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            await call_kiro_mcp_api("q", mock_auth_manager)
+
+        headers = mock_post.call_args.kwargs["headers"]
+        print(f"Comparing: Authorization present = {'Authorization' in headers}")
+        assert headers["Authorization"].startswith("Bearer ")
+        assert headers["x-amzn-codewhisperer-optout"] == "false"
+
+
+class TestMCPErrorLogging:
+    """
+    Tests for MCP HTTP error diagnostics.
+
+    Regression: only the status code was logged, so the API's actionable message
+    ("profileArn is required for this request.") was discarded, making the
+    failure undiagnosable from logs.
+    """
+
+    @pytest.mark.asyncio
+    async def test_logs_response_body_on_http_error(self, mock_auth_manager):
+        """
+        What it does: Verifies the error response body is included in the log.
+        Purpose: The body carries the actionable reason; logging only the status
+                 code is what hid this bug.
+        """
+        from loguru import logger as loguru_logger
+
+        print("Setup: HTTP 400 with profileArn message...")
+        mock_response = Mock()
+        mock_response.status_code = 400
+        mock_response.text = '{"message":"profileArn is required for this request.","reason":null}'
+
+        mock_post = AsyncMock(return_value=mock_response)
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value.post = mock_post
+
+        captured = []
+        sink = loguru_logger.add(lambda m: captured.append(str(m)), level="ERROR")
+        try:
+            print("Action: Calling call_kiro_mcp_api...")
+            with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+                tool_use_id, results = await call_kiro_mcp_api("q", mock_auth_manager)
+        finally:
+            loguru_logger.remove(sink)
+
+        joined = "\n".join(captured)
+        print(f"Comparing: logged {len(captured)} ERROR line(s)")
+        assert tool_use_id is None
+        assert results is None
+        assert "400" in joined
+        assert "profileArn is required" in joined
+        # Actionable remediation hint for the user
+        assert "PROFILE_ARN" in joined
+
+    @pytest.mark.asyncio
+    async def test_unreadable_body_does_not_mask_status(self, mock_auth_manager):
+        """
+        What it does: Verifies a response whose .text raises still logs the HTTP status.
+        Purpose: Reading the body must never throw, otherwise the real status is
+                 lost to the generic exception handler (which is exactly what
+                 happened with a bare Mock during development).
+        """
+        from loguru import logger as loguru_logger
+
+        print("Setup: HTTP 500 whose .text raises...")
+
+        class ExplodingText:
+            status_code = 500
+
+            @property
+            def text(self):
+                raise RuntimeError("body unavailable")
+
+        mock_post = AsyncMock(return_value=ExplodingText())
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value.post = mock_post
+
+        captured = []
+        sink = loguru_logger.add(lambda m: captured.append(str(m)), level="ERROR")
+        try:
+            print("Action: Calling call_kiro_mcp_api...")
+            with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+                tool_use_id, results = await call_kiro_mcp_api("q", mock_auth_manager)
+        finally:
+            loguru_logger.remove(sink)
+
+        joined = "\n".join(captured)
+        print(f"Comparing: logged = {joined[:120]}")
+        assert tool_use_id is None
+        assert results is None
+        assert "500" in joined
+        # Must be reported as an HTTP error, not swallowed as a generic exception
+        assert "unexpected exception" not in joined.lower()
+
+
+# ==================================================================================================
 # Tests for Search Summary Generation
 # ==================================================================================================
 

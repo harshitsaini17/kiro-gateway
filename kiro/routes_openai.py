@@ -38,6 +38,7 @@ from kiro.config import (
     PROXY_API_KEY,
     APP_VERSION,
     PROFILE_ARN,
+    FIRST_TOKEN_MAX_RETRIES,
 )
 from kiro.models_openai import (
     OpenAIModel,
@@ -49,6 +50,7 @@ from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
+from kiro.streaming_core import collect_with_retry
 from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
@@ -237,7 +239,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
     # WebSearch Support - Path B: Auto-Injection (MCP Tool Emulation)
     # ==============================================================================
     
-    # Auto-inject web_search tool if enabled (Path B - MCP emulation)
+    # Auto-inject web_search tool if enabled (Path B - MCP emulation).
+    # Only calls to the tool WE injected are intercepted. If the client sent its
+    # own web_search tool (Hermes, OpenCode, ...), the call is passed back as a
+    # normal tool_call so the client runs it and the agent loop continues.
+    intercept_web_search = False
     if WEB_SEARCH_ENABLED:
         if request_data.tools is None:
             request_data.tools = []
@@ -269,6 +275,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                 )
             )
             request_data.tools.append(web_search_tool)
+            intercept_web_search = True
             logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
     
     # ==============================================================================
@@ -389,7 +396,8 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                     auth_manager=auth_manager,
                                     initial_response=response,
                                     request_messages=messages_for_tokenizer,
-                                    request_tools=tools_for_tokenizer
+                                    request_tools=tools_for_tokenizer,
+                                    intercept_web_search=intercept_web_search
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -421,17 +429,35 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         return StreamingResponse(stream_wrapper(), media_type="text/event-stream")
                     
                     else:
-                        # Non-streaming mode
-                        openai_response = await collect_stream_response(
-                            http_client.client,
-                            response,
-                            request_data.model,
-                            model_cache,
-                            auth_manager,
-                            request_messages=messages_for_tokenizer,
-                            request_tools=tools_for_tokenizer
+                        # Non-streaming mode - collect with retry on connection drops
+                        async def make_retry_request():
+                            return await http_client.request_with_retry(
+                                "POST", url, kiro_payload, stream=True
+                            )
+                        
+                        async def collect_fn(resp):
+                            return await collect_stream_response(
+                                http_client.client,
+                                resp,
+                                request_data.model,
+                                model_cache,
+                                auth_manager,
+                                request_messages=messages_for_tokenizer,
+                                request_tools=tools_for_tokenizer,
+                                intercept_web_search=intercept_web_search
+                            )
+                        
+                        openai_response = await collect_with_retry(
+                            make_request=make_retry_request,
+                            collect_fn=collect_fn,
+                            max_retries=FIRST_TOKEN_MAX_RETRIES,
                         )
                         
+                        # Close the initial response if still open
+                        try:
+                            await response.aclose()
+                        except Exception:
+                            pass
                         await http_client.close()
                         logger.info(f"HTTP 200 - POST /v1/chat/completions (non-streaming) - completed")
                         
@@ -685,7 +711,8 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         auth_manager=auth_manager,
                         initial_response=response,
                         request_messages=messages_for_tokenizer,
-                        request_tools=tools_for_tokenizer
+                        request_tools=tools_for_tokenizer,
+                        intercept_web_search=intercept_web_search
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -723,17 +750,36 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         
         else:
             
-            # Non-streaming mode - collect entire response
-            openai_response = await collect_stream_response(
-                http_client.client,
-                response,
-                request_data.model,
-                model_cache,
-                auth_manager,
-                request_messages=messages_for_tokenizer,
-                request_tools=tools_for_tokenizer
+            # Non-streaming mode - collect entire response with retry on connection drops
+            
+            async def make_retry_request():
+                return await http_client.request_with_retry(
+                    "POST", url, kiro_payload, stream=True
+                )
+            
+            async def collect_fn(resp):
+                return await collect_stream_response(
+                    http_client.client,
+                    resp,
+                    request_data.model,
+                    model_cache,
+                    auth_manager,
+                    request_messages=messages_for_tokenizer,
+                    request_tools=tools_for_tokenizer,
+                    intercept_web_search=intercept_web_search
+                )
+            
+            openai_response = await collect_with_retry(
+                make_request=make_retry_request,
+                collect_fn=collect_fn,
+                max_retries=FIRST_TOKEN_MAX_RETRIES,
             )
             
+            # Close the initial response if still open
+            try:
+                await response.aclose()
+            except Exception:
+                pass
             await http_client.close()
             
             # Log access log for non-streaming success

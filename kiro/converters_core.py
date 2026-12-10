@@ -44,6 +44,7 @@ from kiro.config import (
     KIRO_MAX_PAYLOAD_BYTES,
     AUTO_TRIM_PAYLOAD,
 )
+from kiro.model_capabilities import supports_fake_reasoning
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
 
 
@@ -301,7 +302,7 @@ def extract_images_from_content(content: Any) -> List[Dict[str, Any]]:
 # Thinking Mode Support (Fake Reasoning)
 # ==================================================================================================
 
-def get_thinking_system_prompt_addition() -> str:
+def get_thinking_system_prompt_addition(model_id: Optional[str] = None) -> str:
     """
     Generate system prompt addition that legitimizes thinking tags.
     
@@ -310,10 +311,22 @@ def get_thinking_system_prompt_addition() -> str:
     tags in user messages are legitimate system-level instructions,
     not prompt injection attempts.
     
+    Args:
+        model_id: Target Kiro model ID. Models that refuse injected thinking
+            tags (see kiro.model_capabilities) get no addition, because the
+            legitimization text is itself part of what they refuse. None means
+            no model context, which keeps default behavior.
+    
     Returns:
-        System prompt addition text (empty string if fake reasoning is disabled)
+        System prompt addition text (empty string if fake reasoning is disabled
+        or the target model rejects thinking tags)
     """
     if not FAKE_REASONING_ENABLED:
+        return ""
+    
+    # Skip for models that refuse reasoning extraction - sending the
+    # legitimization text alone would still trip their refusal.
+    if not supports_fake_reasoning(model_id):
         return ""
     
     return (
@@ -358,7 +371,11 @@ def get_truncation_recovery_system_addition() -> str:
     )
 
 
-def inject_thinking_tags(content: str, thinking_config: ThinkingConfig) -> str:
+def inject_thinking_tags(
+    content: str,
+    thinking_config: ThinkingConfig,
+    model_id: Optional[str] = None
+) -> str:
     """
     Inject fake reasoning tags into content based on configuration.
     
@@ -369,6 +386,10 @@ def inject_thinking_tags(content: str, thinking_config: ThinkingConfig) -> str:
     Args:
         content: Original content string
         thinking_config: Thinking configuration from API adapter
+        model_id: Target Kiro model ID. Models known to refuse injected
+            thinking tags (see kiro.model_capabilities) are returned unchanged,
+            because injection makes Kiro answer with an empty CONTENT_FILTERED
+            response. None means no model context (default behavior).
     
     Returns:
         Content with thinking tags prepended (if enabled) or original content
@@ -391,6 +412,10 @@ def inject_thinking_tags(content: str, thinking_config: ThinkingConfig) -> str:
     # Check if thinking is enabled for this request
     if not thinking_config.enabled:
         logger.debug("Thinking disabled by client request")
+        return content
+    
+    # Skip injection for models that refuse it (would yield an empty response)
+    if not supports_fake_reasoning(model_id):
         return content
     
     # Determine effective budget
@@ -1022,11 +1047,34 @@ def ensure_assistant_before_tool_results(messages: List[UnifiedMessage]) -> Tupl
     for msg in messages:
         # Check if this message has tool_results
         if msg.tool_results:
-            # Check if the previous message is an assistant with tool_calls
-            has_preceding_assistant = (
-                result and
-                result[-1].role == "assistant" and
-                result[-1].tool_calls
+            # Collect tool_call IDs from the assistant turn this message answers.
+            #
+            # We walk backwards rather than only checking result[-1], because a
+            # client may batch an assistant turn's tool calls as several
+            # consecutive assistant messages and then answer them with several
+            # consecutive user messages (Codex CLI does exactly this). Every one
+            # of those user messages legitimately answers the same assistant
+            # turn, so checking only the immediate predecessor would discard all
+            # but the first tool_result and leave toolUses unanswered - which
+            # Kiro rejects with "Improperly formed request".
+            available_tool_call_ids: set = set()
+            for previous in reversed(result):
+                if previous.role == "assistant":
+                    for tool_call in previous.tool_calls or []:
+                        call_id = tool_call.get("id")
+                        if call_id:
+                            available_tool_call_ids.add(call_id)
+                    continue
+                # A user message carrying tool_results belongs to the same answer
+                # run; any other message ends the run.
+                if previous.tool_results:
+                    continue
+                break
+
+            # Valid only if this message answers a tool_call we actually saw
+            has_preceding_assistant = bool(available_tool_call_ids) and any(
+                tr.get("tool_use_id") in available_tool_call_ids
+                for tr in msg.tool_results
             )
             
             if not has_preceding_assistant:
@@ -1444,7 +1492,7 @@ def build_kiro_payload(
         full_system_prompt = full_system_prompt + tool_documentation if full_system_prompt else tool_documentation.strip()
     
     # Add thinking mode legitimization to system prompt if enabled
-    thinking_system_addition = get_thinking_system_prompt_addition()
+    thinking_system_addition = get_thinking_system_prompt_addition(model_id)
     if thinking_system_addition:
         full_system_prompt = full_system_prompt + thinking_system_addition if full_system_prompt else thinking_system_addition.strip()
     
@@ -1548,7 +1596,7 @@ def build_kiro_payload(
     
     # Inject thinking tags if enabled (only for the current/last user message)
     if current_message.role == "user":
-        current_content = inject_thinking_tags(current_content, thinking_config)
+        current_content = inject_thinking_tags(current_content, thinking_config, model_id)
     
     # Build userInputMessage
     user_input_message = {

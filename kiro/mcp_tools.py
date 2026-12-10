@@ -40,7 +40,9 @@ import httpx
 from fastapi.responses import JSONResponse, StreamingResponse
 from loguru import logger
 
+from kiro.config import PROFILE_ARN
 from kiro.tokenizer import count_message_tokens, count_tokens
+from kiro.utils import get_kiro_mcp_headers
 
 # Import debug_logger
 try:
@@ -125,7 +127,21 @@ async def call_kiro_mcp_api(
     request_id = f"web_search_tooluse_{random_22}_{timestamp}_{random_8}"
     tool_use_id = f"srvtoolu_{uuid.uuid4().hex[:32]}"
     
+    # Resolve profileArn (required by runtime.kiro.dev for /mcp requests).
+    # Same resolution order as the chat routes: account credentials first,
+    # then the global PROFILE_ARN from config.
+    profile_arn = auth_manager.profile_arn or PROFILE_ARN or ""
+    if not profile_arn:
+        logger.warning(
+            "web_search: no profileArn available (checked credentials and PROFILE_ARN). "
+            "Kiro MCP API requires it and will reject this request with HTTP 400. "
+            "Set PROFILE_ARN in .env to enable web search."
+        )
+
     # Build MCP request
+    # NOTE: profileArn belongs at the TOP LEVEL of the JSON-RPC envelope.
+    # Placing it in params or params.arguments is ignored by the API and still
+    # returns 400 "profileArn is required for this request."
     mcp_request = {
         "id": request_id,
         "jsonrpc": "2.0",
@@ -135,6 +151,8 @@ async def call_kiro_mcp_api(
             "arguments": {"query": query}
         }
     }
+    if profile_arn:
+        mcp_request["profileArn"] = profile_arn
     
     # Log MCP request
     try:
@@ -147,12 +165,10 @@ async def call_kiro_mcp_api(
     try:
         token = await auth_manager.get_access_token()
         
-        # EXACT headers from architecture
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "x-amzn-codewhisperer-optout": "false",
-            "Content-Type": "application/json"
-        }
+        # Headers must include the Kiro IDE User-Agent/fingerprint. Without them
+        # the MCP endpoint returns HTTP 403 "User is not authorized to make this
+        # call." even with a valid token and profileArn.
+        headers = get_kiro_mcp_headers(auth_manager, token)
         
         mcp_url = f"{auth_manager.q_host}/mcp"
         logger.debug(f"Calling MCP API: {mcp_url}")
@@ -161,7 +177,27 @@ async def call_kiro_mcp_api(
             response = await client.post(mcp_url, json=mcp_request, headers=headers)
             
             if response.status_code != 200:
-                logger.error(f"MCP API error: {response.status_code}")
+                # Include the response body - Kiro returns actionable messages here
+                # (e.g. "profileArn is required for this request."). Logging only the
+                # status code makes these failures undiagnosable.
+                # Read the body defensively: it must never raise here, otherwise
+                # the real HTTP status would be lost to the generic handler below.
+                try:
+                    body_text = response.text
+                    if not isinstance(body_text, str):
+                        body_text = ""
+                except Exception:
+                    body_text = ""
+
+                error_body = body_text[:500] if body_text else "(empty body)"
+                logger.error(
+                    f"MCP API error: HTTP {response.status_code} - {error_body}"
+                )
+                if response.status_code == 400 and "profileArn" in body_text:
+                    logger.error(
+                        "web_search failed: Kiro MCP API requires a valid profileArn. "
+                        "Set PROFILE_ARN in .env or ensure your credentials include one."
+                    )
                 return None, None
             
             mcp_response = response.json()

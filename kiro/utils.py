@@ -25,9 +25,8 @@ and other common utilities.
 """
 
 import hashlib
-import json
 import uuid
-from typing import TYPE_CHECKING, List, Dict, Any
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
@@ -80,12 +79,73 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/x-amz-json-1.0",
         "x-amz-target": "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
-        "User-Agent": f"aws-sdk-js/1.0.27 ua/2.1 os/win32#10.0.19044 lang/js md/nodejs#22.21.1 api/codewhispererstreaming#1.0.27 m/E KiroIDE-0.7.45-{fingerprint}",
-        "x-amz-user-agent": f"aws-sdk-js/1.0.27 KiroIDE-0.7.45-{fingerprint}",
+        "User-Agent": _build_user_agent(fingerprint),
+        "x-amz-user-agent": _build_amz_user_agent(fingerprint),
         "x-amzn-codewhisperer-optout": "true",
         "x-amzn-kiro-agent-mode": "vibe",
         "amz-sdk-invocation-id": str(uuid.uuid4()),
         "amz-sdk-request": "attempt=1; max=3",
+    }
+
+
+def _build_user_agent(fingerprint: str) -> str:
+    """
+    Build the full User-Agent string identifying the client as Kiro IDE.
+
+    Args:
+        fingerprint: Client fingerprint from the auth manager
+
+    Returns:
+        User-Agent header value
+    """
+    return (
+        f"aws-sdk-js/1.0.27 ua/2.1 os/win32#10.0.19044 lang/js "
+        f"md/nodejs#22.21.1 api/codewhispererstreaming#1.0.27 m/E "
+        f"KiroIDE-0.7.45-{fingerprint}"
+    )
+
+
+def _build_amz_user_agent(fingerprint: str) -> str:
+    """
+    Build the short x-amz-user-agent string.
+
+    Args:
+        fingerprint: Client fingerprint from the auth manager
+
+    Returns:
+        x-amz-user-agent header value
+    """
+    return f"aws-sdk-js/1.0.27 KiroIDE-0.7.45-{fingerprint}"
+
+
+def get_kiro_mcp_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
+    """
+    Builds headers for Kiro MCP API requests (JSON-RPC endpoint).
+
+    Differs from get_kiro_headers() in two important ways:
+    - Content-Type is "application/json" (JSON-RPC), not "application/x-amz-json-1.0"
+    - No x-amz-target header (that is specific to the streaming chat service)
+
+    The User-Agent and x-amz-user-agent headers are REQUIRED: without them the
+    MCP endpoint rejects the request with HTTP 403
+    "User is not authorized to make this call." even when the token and
+    profileArn are valid.
+
+    Args:
+        auth_manager: Authentication manager for obtaining fingerprint
+        token: Access token for authorization
+
+    Returns:
+        Dictionary with headers for the MCP HTTP request
+    """
+    fingerprint = auth_manager.fingerprint
+
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": _build_user_agent(fingerprint),
+        "x-amz-user-agent": _build_amz_user_agent(fingerprint),
+        "x-amzn-codewhisperer-optout": "false",
     }
 
 
@@ -99,68 +159,27 @@ def generate_completion_id() -> str:
     return f"chatcmpl-{uuid.uuid4().hex}"
 
 
-def generate_conversation_id(messages: List[Dict[str, Any]] = None) -> str:
+def generate_conversation_id() -> str:
     """
-    Generates a stable conversation ID based on message history.
-    
-    For truncation recovery, we need a stable ID that persists across requests
-    in the same conversation. This is generated from a hash of key messages.
-    
-    If no messages provided, falls back to random UUID (for backward compatibility).
-    
-    Args:
-        messages: List of messages in the conversation (optional)
-    
+    Generates a random conversation ID for the Kiro API payload.
+
+    Kiro's `conversationId` field is populated fresh on every request.
+    Upstream prompt-cache reuse is keyed on the reconstructed prompt content
+    (system prompt, history, tool definitions), not on this identifier, so a
+    new value per request carries no caching cost.
+
+    Note:
+        This is deliberately NOT a stable per-conversation identifier. A prior
+        implementation derived a SHA-256 hash from message history, documented
+        as being "for truncation recovery", but no call site ever passed
+        messages and no consumer ever read the result, so the branch was
+        unreachable. It was removed rather than wired up, because truncation
+        recovery does not reference a conversation ID at all.
+
     Returns:
-        Stable conversation ID (16-char hex) or random UUID
-    
-    Example:
-        >>> messages = [
-        ...     {"role": "user", "content": "Hello"},
-        ...     {"role": "assistant", "content": "Hi there!"}
-        ... ]
-        >>> conv_id = generate_conversation_id(messages)
-        >>> # Same messages will always produce same ID
+        Random UUID4 string
     """
-    if not messages:
-        # Fallback to random UUID for backward compatibility
-        return str(uuid.uuid4())
-    
-    # Use first 3 messages + last message for stability
-    # This ensures the ID stays the same as conversation grows,
-    # but changes if the conversation history is different
-    if len(messages) <= 3:
-        key_messages = messages
-    else:
-        key_messages = messages[:3] + [messages[-1]]
-    
-    # Extract role and first 100 chars of content for hashing
-    # This makes the hash stable even if content has minor formatting differences
-    simplified_messages = []
-    for msg in key_messages:
-        role = msg.get("role", "unknown")
-        content = msg.get("content", "")
-        
-        # Handle different content formats (string, list, dict)
-        if isinstance(content, str):
-            content_str = content[:100]
-        elif isinstance(content, list):
-            # For Anthropic-style content blocks
-            content_str = json.dumps(content, sort_keys=True)[:100]
-        else:
-            content_str = str(content)[:100]
-        
-        simplified_messages.append({
-            "role": role,
-            "content": content_str
-        })
-    
-    # Generate stable hash
-    content_json = json.dumps(simplified_messages, sort_keys=True)
-    hash_digest = hashlib.sha256(content_json.encode()).hexdigest()
-    
-    # Return first 16 chars for readability (still 64 bits of entropy)
-    return hash_digest[:16]
+    return str(uuid.uuid4())
 
 
 def generate_tool_call_id() -> str:

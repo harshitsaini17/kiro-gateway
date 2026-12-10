@@ -561,6 +561,216 @@ class TestAwsEventStreamParserFeed:
         assert len(events) == 1
 
 
+class TestAwsEventStreamParserReasoning:
+    """Tests for native reasoning (reasoningContentEvent) parsing."""
+
+    def test_parses_reasoning_event(self, aws_event_parser):
+        """
+        What it does: Tests parsing of a native reasoning event.
+        Goal: Ensure {"text": ...} payloads are captured as reasoning.
+        """
+        print("Setup: Chunk with reasoning text...")
+        chunk = b'{"text":"Let me think about this"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "reasoning"
+        assert events[0]["data"] == "Let me think about this"
+
+    def test_parses_multiple_reasoning_events(self, aws_event_parser):
+        """
+        What it does: Tests parsing of consecutive reasoning events.
+        Goal: Ensure all reasoning chunks are captured in order.
+        """
+        print("Setup: Chunk with multiple reasoning events...")
+        chunk = b'{"text":"First"}{"text":"Second"}{"text":"Third"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 3
+        assert [e["data"] for e in events] == ["First", "Second", "Third"]
+        assert all(e["type"] == "reasoning" for e in events)
+
+    def test_reasoning_not_deduplicated(self, aws_event_parser):
+        """
+        What it does: Tests that identical reasoning chunks are kept.
+        Goal: Reasoning uses a separate channel and must not be subject to
+              content deduplication (repeated reasoning steps are valid).
+        """
+        print("Setup: Two identical reasoning chunks...")
+
+        events1 = aws_event_parser.feed(b'{"text":"Same step"}')
+        events2 = aws_event_parser.feed(b'{"text":"Same step"}')
+
+        print(f"First: {events1}, Second: {events2}")
+        assert len(events1) == 1
+        assert len(events2) == 1
+        assert events2[0]["type"] == "reasoning"
+
+    def test_ignores_signature_event(self, aws_event_parser):
+        """
+        What it does: Tests that the reasoning signature event is ignored.
+        Goal: The final reasoningContentEvent carries {"signature": ...} with
+              no "text"; it must produce no reasoning event.
+        """
+        print("Setup: Reasoning followed by signature...")
+        chunk = b'{"text":"thinking"}{"signature":"EvcBCnEIDxAB"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "reasoning"
+        assert events[0]["data"] == "thinking"
+
+    def test_ignores_empty_reasoning_text(self, aws_event_parser):
+        """
+        What it does: Tests that an empty reasoning text is ignored.
+        Goal: Ensure {"text": ""} yields no event.
+        """
+        print("Setup: Reasoning with empty text...")
+        chunk = b'{"text":""}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 0
+
+    def test_preserves_reasoning_then_content_order(self, aws_event_parser):
+        """
+        What it does: Tests ordering of reasoning vs content events.
+        Goal: Reasoning emitted before the answer must be yielded first,
+              matching the real Kiro stream layout (reasoning -> signature -> content).
+        """
+        print("Setup: Reasoning, signature, then content...")
+        chunk = (
+            b'{"text":"step one"}'
+            b'{"text":"step two"}'
+            b'{"signature":"SIG"}'
+            b'{"content":"answer"}'
+        )
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        types = [e["type"] for e in events]
+        assert types == ["reasoning", "reasoning", "content"]
+        assert events[0]["data"] == "step one"
+        assert events[1]["data"] == "step two"
+        assert events[2]["data"] == "answer"
+
+    def test_reasoning_with_inner_braces(self, aws_event_parser):
+        """
+        What it does: Tests reasoning text containing literal (unescaped) braces.
+        Goal: Ensure braces inside the reasoning string don't break brace matching.
+        """
+        print("Setup: Reasoning with literal braces inside the string...")
+        chunk = b'{"text":"use a dict like {key: value} here"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "reasoning"
+        assert events[0]["data"] == "use a dict like {key: value} here"
+
+    def test_reasoning_with_escaped_quotes(self, aws_event_parser):
+        """
+        What it does: Tests reasoning text containing escaped quotes.
+        Goal: Ensure escaped quotes don't prematurely end the string.
+        """
+        print("Setup: Reasoning with escaped quotes...")
+        chunk = b'{"text":"say \\"hello\\" loudly"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "reasoning"
+        assert events[0]["data"] == 'say "hello" loudly'
+
+    def test_malformed_reasoning_json_does_not_crash(self, aws_event_parser):
+        """
+        What it does: Tests that invalid reasoning JSON is skipped gracefully.
+        Goal: A reasoning payload with balanced braces but invalid JSON must be
+              skipped (logged) without crashing, and subsequent valid events
+              must still be parsed.
+        """
+        print("Setup: Invalid (but brace-balanced) reasoning JSON + valid content...")
+        # "bad" is not valid JSON, but braces balance so extraction succeeds
+        chunk = b'{"text":bad}{"content":"still works"}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        # The invalid reasoning blob is skipped; valid content still parses
+        content_events = [e for e in events if e["type"] == "content"]
+        assert len(content_events) == 1
+        assert content_events[0]["data"] == "still works"
+
+    def test_incomplete_reasoning_is_buffered(self, aws_event_parser):
+        """
+        What it does: Tests that an incomplete reasoning payload is buffered.
+        Goal: A reasoning event split before completion must not emit an event
+              until the closing brace arrives.
+        """
+        print("Setup: Incomplete reasoning payload...")
+        events = aws_event_parser.feed(b'{"text":"unfinished')
+
+        print(f"Result: {events}")
+        assert len(events) == 0
+        assert "text" in aws_event_parser.buffer
+
+    def test_reasoning_completes_across_chunks(self, aws_event_parser):
+        """
+        What it does: Tests reasoning JSON split across network chunks.
+        Goal: Ensure a reasoning event split mid-payload is reassembled.
+        """
+        print("Setup: Reasoning split across two chunks...")
+        events1 = aws_event_parser.feed(b'{"text":"par')
+        events2 = aws_event_parser.feed(b'tial text"}')
+
+        print(f"First: {events1}, Second: {events2}")
+        assert len(events1) == 0
+        assert len(events2) == 1
+        assert events2[0]["type"] == "reasoning"
+        assert events2[0]["data"] == "partial text"
+
+    def test_reasoning_does_not_interfere_with_tool_calls(self, aws_event_parser):
+        """
+        What it does: Tests reasoning mixed with a tool call.
+        Goal: Reasoning text containing {"input": like substrings must not be
+              misparsed as tool input events.
+        """
+        print("Setup: Reasoning then tool call...")
+        chunk = (
+            b'{"text":"I will call a tool"}'
+            b'{"name":"bash","toolUseId":"call_1"}'
+        )
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        reasoning = [e for e in events if e["type"] == "reasoning"]
+        assert len(reasoning) == 1
+        assert reasoning[0]["data"] == "I will call a tool"
+        # Tool start is tracked internally (returns None), so verify state
+        assert aws_event_parser.current_tool_call is not None
+        assert aws_event_parser.current_tool_call["function"]["name"] == "bash"
+
+
 class TestAwsEventStreamParserToolCalls:
     """Tests for tool calls parsing."""
     

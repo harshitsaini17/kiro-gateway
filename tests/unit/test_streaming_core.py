@@ -26,6 +26,7 @@ from kiro.streaming_core import (
     collect_stream_to_result,
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry,
+    collect_with_retry,
     _process_chunk,
 )
 
@@ -344,7 +345,84 @@ class TestParseKiroStream:
         assert content_events[0].content == "Hello"
         assert content_events[1].content == " World"
         print("✓ Content events parsed correctly")
-    
+
+    @pytest.mark.asyncio
+    async def test_parses_native_reasoning_end_to_end(self, mock_response):
+        """
+        What it does: Feeds a real opus-4.8-style native reasoning stream through
+                      the REAL parser (no mocked AwsEventStreamParser).
+        Goal: Verify reasoningContentEvent {"text": ...} chunks become thinking
+              events, the {"signature": ...} event is ignored, and the answer
+              {"content": ...} becomes content events. This is the regression
+              test for native reasoning being silently dropped.
+        """
+        print("Setup: Real raw stream with native reasoning + signature + content...")
+        payload = (
+            b'{"text":"I need to think"}'
+            b'{"text":" about this carefully."}'
+            b'{"signature":"EvcBCnEIDxABGAIqQ"}'
+            b'{"content":"The answer is 42."}'
+            b'{"contextUsagePercentage":14.0}'
+        )
+
+        async def mock_aiter_bytes():
+            # Split across two chunks to simulate network fragmentation
+            yield payload[:25]
+            yield payload[25:]
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream with real parser and thinking parser...")
+        events = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', True):
+            with patch('kiro.streaming_core.FAKE_REASONING_HANDLING', "as_reasoning_content"):
+                async for event in parse_kiro_stream(mock_response, first_token_timeout=30):
+                    events.append(event)
+
+        thinking = "".join(e.thinking_content or "" for e in events if e.type == "thinking")
+        content = "".join(e.content or "" for e in events if e.type == "content")
+        print(f"thinking={thinking!r}")
+        print(f"content={content!r}")
+
+        assert thinking == "I need to think about this carefully."
+        assert content == "The answer is 42."
+        # Signature must not leak into thinking or content
+        assert "EvcBC" not in thinking
+        assert "EvcBC" not in content
+        print("✓ Native reasoning captured end-to-end, signature ignored")
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_respects_disabled_fake_reasoning(self, mock_response):
+        """
+        What it does: Feeds native reasoning while FAKE_REASONING is disabled.
+        Goal: Verify reasoning is NOT emitted when the user disabled reasoning,
+              but regular content still flows.
+        """
+        print("Setup: Native reasoning stream with FAKE_REASONING disabled...")
+        payload = (
+            b'{"text":"should be hidden"}'
+            b'{"content":"visible answer"}'
+        )
+
+        async def mock_aiter_bytes():
+            yield payload
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream with FAKE_REASONING_ENABLED=False...")
+        events = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            async for event in parse_kiro_stream(mock_response, first_token_timeout=30):
+                events.append(event)
+
+        thinking = "".join(e.thinking_content or "" for e in events if e.type == "thinking")
+        content = "".join(e.content or "" for e in events if e.type == "content")
+        print(f"thinking={thinking!r}, content={content!r}")
+
+        assert thinking == ""
+        assert content == "visible answer"
+        print("✓ Native reasoning suppressed when fake reasoning disabled")
+
     @pytest.mark.asyncio
     async def test_parses_usage_events(self, mock_response, mock_parser):
         """
@@ -675,6 +753,127 @@ class TestProcessChunk:
         assert len(thinking_events) == 1
         assert thinking_events[0].thinking_content == "Let me think"
         print("✓ Thinking content yielded correctly")
+
+    @pytest.mark.asyncio
+    async def test_processes_native_reasoning_event(self, mock_parser):
+        """
+        What it does: Processes a native reasoning event (reasoningContentEvent).
+        Goal: Verify native reasoning text is converted to a thinking KiroEvent.
+        """
+        print("Setup: Mock parser with native reasoning event...")
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "thinking hard"}]
+
+        mock_thinking_parser = MagicMock()
+        mock_thinking_parser.process_for_output.return_value = "thinking hard"
+
+        print("Action: Processing chunk with native reasoning...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', mock_thinking_parser):
+            events.append(event)
+
+        print(f"Received {len(events)} events")
+        assert len(events) == 1
+        assert events[0].type == "thinking"
+        assert events[0].thinking_content == "thinking hard"
+        mock_thinking_parser.process_for_output.assert_called_once_with(
+            "thinking hard", is_first=False, is_last=False
+        )
+        print("✓ Native reasoning converted to thinking event")
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_respects_remove_mode(self, mock_parser):
+        """
+        What it does: Drops native reasoning when handling mode removes it.
+        Goal: Verify process_for_output returning None yields no thinking event.
+        """
+        print("Setup: Native reasoning with remove-mode processing...")
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "secret thoughts"}]
+
+        mock_thinking_parser = MagicMock()
+        mock_thinking_parser.process_for_output.return_value = None  # "remove" mode
+
+        print("Action: Processing chunk...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', mock_thinking_parser):
+            events.append(event)
+
+        print(f"Received {len(events)} events")
+        assert len(events) == 0
+        print("✓ Native reasoning correctly dropped in remove mode")
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_skipped_without_thinking_parser(self, mock_parser):
+        """
+        What it does: Skips native reasoning when no thinking parser is active.
+        Goal: When fake reasoning is disabled (thinking_parser=None), native
+              reasoning must not be emitted (respects user's disable).
+        """
+        print("Setup: Native reasoning with no thinking parser...")
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "thinking"}]
+
+        print("Action: Processing chunk with thinking_parser=None...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', None):
+            events.append(event)
+
+        print(f"Received {len(events)} events")
+        assert len(events) == 0
+        print("✓ Native reasoning skipped when thinking parser disabled")
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_empty_text_ignored(self, mock_parser):
+        """
+        What it does: Ignores empty native reasoning text.
+        Goal: Ensure empty reasoning payloads yield no events.
+        """
+        print("Setup: Empty native reasoning payload...")
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": ""}]
+
+        mock_thinking_parser = MagicMock()
+
+        print("Action: Processing chunk...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', mock_thinking_parser):
+            events.append(event)
+
+        print(f"Received {len(events)} events")
+        assert len(events) == 0
+        mock_thinking_parser.process_for_output.assert_not_called()
+        print("✓ Empty native reasoning ignored")
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_with_content_same_chunk(self, mock_parser):
+        """
+        What it does: Processes reasoning and content events in the same chunk.
+        Goal: Verify reasoning yields thinking and content yields content, in order.
+        """
+        print("Setup: Reasoning then content in one chunk...")
+        mock_parser.feed.return_value = [
+            {"type": "reasoning", "data": "let me think"},
+            {"type": "content", "data": "final answer"},
+        ]
+
+        mock_thinking_parser = MagicMock()
+        mock_thinking_parser.process_for_output.return_value = "let me think"
+        # Content passes through thinking parser as regular content
+        mock_thinking_parser.feed.return_value = MagicMock(
+            thinking_content=None,
+            regular_content="final answer",
+            is_first_thinking_chunk=False,
+            is_last_thinking_chunk=False,
+        )
+
+        print("Action: Processing chunk...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'chunk', mock_thinking_parser):
+            events.append(event)
+
+        print(f"Received {len(events)} events")
+        types = [e.type for e in events]
+        assert types == ["thinking", "content"]
+        assert events[0].thinking_content == "let me think"
+        assert events[1].content == "final answer"
+        print("✓ Reasoning and content both processed in order")
 
 
 # ==================================================================================================
@@ -1366,8 +1565,8 @@ class TestStreamWithFirstTokenRetryCore:
         print(f"Exception: {exc_info.value}")
         
         assert call_count == 3  # Should try exactly 3 times
-        assert "30" in str(exc_info.value)  # Timeout value in message
         assert "3" in str(exc_info.value)  # Retry count in message
+        assert "FirstTokenTimeoutError" in str(exc_info.value)  # Error type in message
         print("✓ Exception raised after all retries")
     
     @pytest.mark.asyncio
@@ -1832,3 +2031,576 @@ class TestStreamWithFirstTokenRetryCore:
         assert make_request_call_count == 1
         assert len(chunks) == 1
         print("✓ make_request called immediately when initial_response is None")
+
+
+# ==================================================================================================
+# Tests for Connection Drop Retry (RemoteProtocolError / ReadError)
+# ==================================================================================================
+
+class TestStreamWithFirstTokenRetryConnectionDrop:
+    """
+    Tests for retry behavior when Kiro API drops the connection mid-stream.
+    
+    The Kiro API may close the connection without completing the response
+    (RemoteProtocolError: peer closed connection without sending complete
+    message body). The gateway should retry these requests.
+    """
+    
+    @pytest.mark.asyncio
+    async def test_retries_on_remote_protocol_error(self):
+        """
+        What it does: Retries when RemoteProtocolError is raised mid-stream.
+        Goal: Verify connection drops trigger retry logic.
+        """
+        import httpx
+        
+        print("Setup: Mock request that drops connection then succeeds...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_stream_processor(response):
+            nonlocal call_count
+            if call_count == 1:
+                raise httpx.RemoteProtocolError(
+                    "peer closed connection without sending complete message body"
+                )
+            yield "success_chunk"
+        
+        print("Action: Streaming with connection drop on first attempt...")
+        chunks = []
+        
+        async for chunk in stream_with_first_token_retry(
+            make_request=mock_make_request,
+            stream_processor=mock_stream_processor,
+            max_retries=3,
+            first_token_timeout=30
+        ):
+            chunks.append(chunk)
+        
+        print(f"Call count: {call_count}")
+        print(f"Received {len(chunks)} chunks")
+        
+        assert call_count == 2  # First dropped, second success
+        assert len(chunks) == 1
+        assert chunks[0] == "success_chunk"
+        print("✓ Retry on RemoteProtocolError works correctly")
+    
+    @pytest.mark.asyncio
+    async def test_retries_on_read_error(self):
+        """
+        What it does: Retries when httpx.ReadError is raised mid-stream.
+        Goal: Verify read errors trigger retry logic.
+        """
+        import httpx
+        
+        print("Setup: Mock request that raises ReadError then succeeds...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_stream_processor(response):
+            nonlocal call_count
+            if call_count == 1:
+                raise httpx.ReadError("Network connection was reset")
+            yield "recovered_chunk"
+        
+        print("Action: Streaming with ReadError on first attempt...")
+        chunks = []
+        
+        async for chunk in stream_with_first_token_retry(
+            make_request=mock_make_request,
+            stream_processor=mock_stream_processor,
+            max_retries=3,
+            first_token_timeout=30
+        ):
+            chunks.append(chunk)
+        
+        print(f"Call count: {call_count}")
+        print(f"Received {len(chunks)} chunks")
+        
+        assert call_count == 2
+        assert len(chunks) == 1
+        assert chunks[0] == "recovered_chunk"
+        print("✓ Retry on ReadError works correctly")
+    
+    @pytest.mark.asyncio
+    async def test_exhausts_retries_on_persistent_connection_drop(self):
+        """
+        What it does: Raises exception when connection drops on all attempts.
+        Goal: Verify error handling when all retries fail with connection drops.
+        """
+        import httpx
+        
+        print("Setup: Mock request that always drops connection...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_stream_processor(response):
+            raise httpx.RemoteProtocolError("peer closed connection")
+            yield  # Make it a generator
+        
+        print("Action: Streaming with persistent connection drops...")
+        
+        with pytest.raises(Exception) as exc_info:
+            async for chunk in stream_with_first_token_retry(
+                make_request=mock_make_request,
+                stream_processor=mock_stream_processor,
+                max_retries=3,
+                first_token_timeout=30
+            ):
+                pass
+        
+        print(f"Call count: {call_count}")
+        print(f"Exception: {exc_info.value}")
+        
+        assert call_count == 3  # Should try exactly 3 times
+        assert "3" in str(exc_info.value)
+        assert "RemoteProtocolError" in str(exc_info.value)
+        print("✓ Exception raised after all connection drop retries")
+    
+    @pytest.mark.asyncio
+    async def test_closes_response_on_connection_drop(self):
+        """
+        What it does: Closes response when connection drops.
+        Goal: Verify response is properly closed after connection drop.
+        """
+        import httpx
+        
+        print("Setup: Mock response that should be closed on connection drop...")
+        
+        response = AsyncMock()
+        response.status_code = 200
+        response.aclose = AsyncMock()
+        
+        async def mock_make_request():
+            return response
+        
+        async def mock_stream_processor(resp):
+            raise httpx.RemoteProtocolError("peer closed connection")
+            yield  # Make it a generator
+        
+        print("Action: Streaming with connection drop...")
+        
+        try:
+            async for chunk in stream_with_first_token_retry(
+                make_request=mock_make_request,
+                stream_processor=mock_stream_processor,
+                max_retries=2,
+                first_token_timeout=30
+            ):
+                pass
+        except Exception:
+            pass
+        
+        print(f"Response aclose called: {response.aclose.called}")
+        response.aclose.assert_called()
+        print("✓ Response closed on connection drop")
+    
+    @pytest.mark.asyncio
+    async def test_connection_drop_after_first_token_still_retries(self):
+        """
+        What it does: Retries even if connection drops after first token received.
+        Goal: Verify retry works regardless of when the drop occurs.
+        """
+        import httpx
+        
+        print("Setup: Mock request that drops after first token, then succeeds...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_stream_processor(response):
+            nonlocal call_count
+            if call_count == 1:
+                yield "partial_chunk"
+                raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+            yield "full_response"
+        
+        print("Action: Streaming with mid-stream connection drop...")
+        chunks = []
+        
+        async for chunk in stream_with_first_token_retry(
+            make_request=mock_make_request,
+            stream_processor=mock_stream_processor,
+            max_retries=3,
+            first_token_timeout=30
+        ):
+            chunks.append(chunk)
+        
+        print(f"Call count: {call_count}")
+        print(f"Received {len(chunks)} chunks: {chunks}")
+        
+        assert call_count == 2
+        assert "full_response" in chunks
+        print("✓ Retry after mid-stream connection drop works")
+    
+    @pytest.mark.asyncio
+    async def test_mixed_timeout_and_connection_drop_retries(self):
+        """
+        What it does: Retries when first attempt times out and second drops connection.
+        Goal: Verify both error types trigger retry in sequence.
+        """
+        import httpx
+        
+        print("Setup: Mock request with timeout then connection drop then success...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_stream_processor(response):
+            nonlocal call_count
+            if call_count == 1:
+                raise FirstTokenTimeoutError("Timeout on first attempt")
+            if call_count == 2:
+                raise httpx.RemoteProtocolError("peer closed connection")
+            yield "success_after_two_failures"
+        
+        print("Action: Streaming with mixed error types...")
+        chunks = []
+        
+        async for chunk in stream_with_first_token_retry(
+            make_request=mock_make_request,
+            stream_processor=mock_stream_processor,
+            max_retries=3,
+            first_token_timeout=30
+        ):
+            chunks.append(chunk)
+        
+        print(f"Call count: {call_count}")
+        print(f"Received {len(chunks)} chunks")
+        
+        assert call_count == 3  # Three attempts
+        assert len(chunks) == 1
+        assert chunks[0] == "success_after_two_failures"
+        print("✓ Mixed error type retries work correctly")
+
+
+# ==================================================================================================
+# Tests for Non-Streaming Retry (collect_with_retry)
+# ==================================================================================================
+
+class TestCollectWithRetry:
+    """
+    Tests for collect_with_retry() - non-streaming retry on connection drops.
+    
+    This function retries when RemoteProtocolError, ReadError, or
+    FirstTokenTimeoutError occur during response collection.
+    """
+    
+    @pytest.mark.asyncio
+    async def test_returns_result_on_success(self):
+        """
+        What it does: Returns result on first success.
+        Goal: Verify normal operation without retries.
+        """
+        import httpx
+        
+        print("Setup: Mock successful request...")
+        
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        mock_response.aclose = AsyncMock()
+        
+        async def mock_make_request():
+            return mock_response
+        
+        async def mock_collect_fn(resp):
+            return {"content": "success"}
+        
+        print("Action: Collecting with retry...")
+        result = await collect_with_retry(
+            make_request=mock_make_request,
+            collect_fn=mock_collect_fn,
+            max_retries=3
+        )
+        
+        assert result == {"content": "success"}
+        print("✓ Result returned on success")
+    
+    @pytest.mark.asyncio
+    async def test_retries_on_remote_protocol_error(self):
+        """
+        What it does: Retries when RemoteProtocolError is raised.
+        Goal: Verify connection drops trigger retry for non-streaming too.
+        """
+        import httpx
+        
+        print("Setup: Mock request that drops connection then succeeds...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_collect_fn(resp):
+            nonlocal call_count
+            if call_count == 1:
+                raise httpx.RemoteProtocolError("peer closed connection")
+            return {"content": "recovered"}
+        
+        print("Action: Collecting with connection drop on first attempt...")
+        result = await collect_with_retry(
+            make_request=mock_make_request,
+            collect_fn=mock_collect_fn,
+            max_retries=3
+        )
+        
+        assert call_count == 2
+        assert result == {"content": "recovered"}
+        print("✓ Retry on RemoteProtocolError works for non-streaming")
+    
+    @pytest.mark.asyncio
+    async def test_retries_on_read_error(self):
+        """
+        What it does: Retries when ReadError is raised.
+        Goal: Verify read errors trigger retry for non-streaming.
+        """
+        import httpx
+        
+        print("Setup: Mock request with ReadError then success...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_collect_fn(resp):
+            nonlocal call_count
+            if call_count == 1:
+                raise httpx.ReadError("connection reset")
+            return {"content": "ok"}
+        
+        print("Action: Collecting with ReadError on first attempt...")
+        result = await collect_with_retry(
+            make_request=mock_make_request,
+            collect_fn=mock_collect_fn,
+            max_retries=3
+        )
+        
+        assert call_count == 2
+        assert result == {"content": "ok"}
+        print("✓ Retry on ReadError works for non-streaming")
+    
+    @pytest.mark.asyncio
+    async def test_retries_on_first_token_timeout(self):
+        """
+        What it does: Retries when FirstTokenTimeoutError is raised.
+        Goal: Verify timeout errors trigger retry for non-streaming.
+        """
+        print("Setup: Mock request with timeout then success...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_collect_fn(resp):
+            nonlocal call_count
+            if call_count == 1:
+                raise FirstTokenTimeoutError("timeout")
+            return {"content": "late_success"}
+        
+        print("Action: Collecting with timeout on first attempt...")
+        result = await collect_with_retry(
+            make_request=mock_make_request,
+            collect_fn=mock_collect_fn,
+            max_retries=3
+        )
+        
+        assert call_count == 2
+        assert result == {"content": "late_success"}
+        print("✓ Retry on FirstTokenTimeoutError works for non-streaming")
+    
+    @pytest.mark.asyncio
+    async def test_raises_after_all_retries_exhausted(self):
+        """
+        What it does: Raises exception when all retries fail.
+        Goal: Verify error after exhausting retries.
+        """
+        import httpx
+        
+        print("Setup: Mock request that always drops connection...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_collect_fn(resp):
+            raise httpx.RemoteProtocolError("peer closed")
+        
+        print("Action: Collecting with persistent connection drops...")
+        
+        with pytest.raises(Exception) as exc_info:
+            await collect_with_retry(
+                make_request=mock_make_request,
+                collect_fn=mock_collect_fn,
+                max_retries=3
+            )
+        
+        assert call_count == 3
+        assert "3" in str(exc_info.value)
+        assert "RemoteProtocolError" in str(exc_info.value)
+        print("✓ Exception raised after all retries for non-streaming")
+    
+    @pytest.mark.asyncio
+    async def test_closes_response_on_connection_drop(self):
+        """
+        What it does: Closes response when connection drops.
+        Goal: Verify response cleanup after connection drop.
+        """
+        import httpx
+        
+        print("Setup: Mock response that should be closed...")
+        
+        response = AsyncMock()
+        response.status_code = 200
+        response.aclose = AsyncMock()
+        
+        async def mock_make_request():
+            return response
+        
+        async def mock_collect_fn(resp):
+            raise httpx.RemoteProtocolError("peer closed")
+        
+        print("Action: Collecting with connection drop...")
+        
+        try:
+            await collect_with_retry(
+                make_request=mock_make_request,
+                collect_fn=mock_collect_fn,
+                max_retries=2
+            )
+        except Exception:
+            pass
+        
+        response.aclose.assert_called()
+        print("✓ Response closed on connection drop for non-streaming")
+    
+    @pytest.mark.asyncio
+    async def test_http_error_raised_immediately(self):
+        """
+        What it does: HTTP errors (non-200) are raised immediately without retry.
+        Goal: Verify HTTP errors don't trigger retries.
+        """
+        print("Setup: Mock request returning HTTP 400...")
+        
+        mock_response = AsyncMock()
+        mock_response.status_code = 400
+        mock_response.aread = AsyncMock()
+        mock_response.text = "Bad Request"
+        mock_response.aclose = AsyncMock()
+        
+        async def mock_make_request():
+            return mock_response
+        
+        async def mock_collect_fn(resp):
+            return {"should": "not reach"}
+        
+        print("Action: Collecting with HTTP 400...")
+        
+        with pytest.raises(Exception) as exc_info:
+            await collect_with_retry(
+                make_request=mock_make_request,
+                collect_fn=mock_collect_fn,
+                max_retries=3
+            )
+        
+        assert "400" in str(exc_info.value)
+        print("✓ HTTP error raised immediately without retry")
+    
+    @pytest.mark.asyncio
+    async def test_mixed_errors_retries(self):
+        """
+        What it does: Retries through different error types in sequence.
+        Goal: Verify timeout then drop then success works.
+        """
+        import httpx
+        
+        print("Setup: Mock with timeout, then drop, then success...")
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            response = AsyncMock()
+            response.status_code = 200
+            response.aclose = AsyncMock()
+            return response
+        
+        async def mock_collect_fn(resp):
+            nonlocal call_count
+            if call_count == 1:
+                raise FirstTokenTimeoutError("timeout")
+            if call_count == 2:
+                raise httpx.RemoteProtocolError("peer closed")
+            return {"content": "success_after_mixed"}
+        
+        print("Action: Collecting with mixed errors...")
+        result = await collect_with_retry(
+            make_request=mock_make_request,
+            collect_fn=mock_collect_fn,
+            max_retries=3
+        )
+        
+        assert call_count == 3
+        assert result == {"content": "success_after_mixed"}
+        print("✓ Mixed error retries work for non-streaming")
